@@ -249,64 +249,39 @@
         }
     }
 
-    function displayStationModalChart(history) {
-        const ctx = document.getElementById('stationModalPriceChart').getContext('2d');
-        
-        if (stationModalChart) {
-            stationModalChart.destroy();
+    const CHART_COLORS = [
+        'rgb(59, 130, 246)', 'rgb(239, 68, 68)', 'rgb(34, 197, 94)',
+        'rgb(245, 158, 11)', 'rgb(168, 85, 247)', 'rgb(236, 72, 153)',
+        'rgb(20, 184, 166)', 'rgb(249, 115, 22)'
+    ];
+
+    function renderPriceChart(canvasId, existingChart, datasets, options = {}) {
+        const ctx = document.getElementById(canvasId).getContext('2d');
+        if (existingChart) {
+            existingChart.destroy();
         }
 
-        // Group data by fuel_type
-        const groups = {};
-        
-        history.forEach(item => {
-            const key = item.fuel_type;
-            if (!groups[key]) {
-                groups[key] = {
-                    label: item.fuel_type,
-                    data: []
-                };
-            }
-            groups[key].data.push({
-                x: new Date(item.time),
-                y: item.price
-            });
-        });
+        const showLegend = options.showLegend !== undefined ? options.showLegend : true;
+        const legendOptions = showLegend
+            ? (options.legendPosition === 'bottom'
+                ? { display: true, position: 'bottom', labels: { color: '#f1f5f9', boxWidth: 12, padding: 15 } }
+                : { display: true })
+            : { display: false };
 
-        const colors = [
-            'rgb(59, 130, 246)', 'rgb(239, 68, 68)', 'rgb(34, 197, 94)',
-            'rgb(245, 158, 11)', 'rgb(168, 85, 247)', 'rgb(236, 72, 153)',
-            'rgb(20, 184, 166)', 'rgb(249, 115, 22)'
-        ];
-
-        const datasets = Object.values(groups).map((group, index) => ({
-            label: group.label,
-            data: group.data,
-            borderColor: colors[index % colors.length],
-            backgroundColor: colors[index % colors.length].replace('rgb', 'rgba').replace(')', ', 0.1)'),
-            borderWidth: 2,
-            tension: 0.4,
-            fill: false
-        }));
-
-        stationModalChart = new Chart(ctx, {
+        return new Chart(ctx, {
             type: 'line',
-            data: {
-                datasets: datasets
-            },
+            data: { datasets },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                interaction: {
-                    mode: 'index',
-                    intersect: false
-                },
+                interaction: options.interaction || { mode: 'index', intersect: false },
                 plugins: {
-                    legend: { display: true },
+                    legend: legendOptions,
                     tooltip: {
                         callbacks: {
                             label: function(context) {
-                                return `${context.dataset.label}: ${context.parsed.y.toFixed(1)}¢`;
+                                const val = `${context.parsed.y.toFixed(1)}¢`;
+                                return showLegend ? `${context.dataset.label}: ${val}` : val;
                             }
                         }
                     }
@@ -314,10 +289,7 @@
                 scales: {
                     x: {
                         type: 'time',
-                        time: {
-                            unit: 'day',
-                            displayFormats: { day: 'MMM d' }
-                        },
+                        time: { unit: 'day', displayFormats: { day: 'MMM d' } },
                         grid: { color: '#334155' },
                         ticks: { color: '#94a3b8' }
                     },
@@ -332,6 +304,29 @@
                 }
             }
         });
+    }
+
+    function displayStationModalChart(history) {
+        const groups = {};
+        history.forEach(item => {
+            const key = item.fuel_type;
+            if (!groups[key]) {
+                groups[key] = { label: item.fuel_type, data: [] };
+            }
+            groups[key].data.push({ x: new Date(item.time), y: item.price });
+        });
+
+        const datasets = Object.values(groups).map((group, index) => ({
+            label: group.label,
+            data: group.data,
+            borderColor: CHART_COLORS[index % CHART_COLORS.length],
+            backgroundColor: CHART_COLORS[index % CHART_COLORS.length].replace('rgb', 'rgba').replace(')', ', 0.1)'),
+            borderWidth: 2,
+            tension: 0.4,
+            fill: false
+        }));
+
+        stationModalChart = renderPriceChart('stationModalPriceChart', stationModalChart, datasets, { showLegend: true });
     }
     
     function openPriceHistoryModal(stationId, stationName, fuelType) {
@@ -366,64 +361,17 @@
     }
 
     function displayModalChart(history, fuelType) {
-        const ctx = document.getElementById('modalPriceChart').getContext('2d');
-        
-        if (modalChart) {
-            modalChart.destroy();
-        }
-
-        const dataPoints = history.map(item => ({
-            x: new Date(item.time),
-            y: item.price
-        }));
-
-        modalChart = new Chart(ctx, {
-            type: 'line',
-            data: {
-                datasets: [{
-                    label: `${fuelType} Price`,
-                    data: dataPoints,
-                    borderColor: 'rgb(59, 130, 246)',
-                    backgroundColor: 'rgba(59, 130, 246, 0.1)',
-                    borderWidth: 2,
-                    tension: 0.4,
-                    fill: true
-                }]
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: {
-                    legend: { display: false },
-                    tooltip: {
-                        callbacks: {
-                            label: function(context) {
-                                return `${context.parsed.y.toFixed(1)}¢`;
-                            }
-                        }
-                    }
-                },
-                scales: {
-                    x: {
-                        type: 'time',
-                        time: {
-                            unit: 'day',
-                            displayFormats: { day: 'MMM d' }
-                        },
-                        grid: { color: '#334155' },
-                        ticks: { color: '#94a3b8' }
-                    },
-                    y: {
-                        display: true,
-                        grid: { color: '#334155' },
-                        ticks: {
-                            color: '#94a3b8',
-                            callback: value => value.toFixed(1) + '¢'
-                        }
-                    }
-                }
-            }
-        });
+        const dataPoints = history.map(item => ({ x: new Date(item.time), y: item.price }));
+        const datasets = [{
+            label: `${fuelType} Price`,
+            data: dataPoints,
+            borderColor: 'rgb(59, 130, 246)',
+            backgroundColor: 'rgba(59, 130, 246, 0.1)',
+            borderWidth: 2,
+            tension: 0.4,
+            fill: true
+        }];
+        modalChart = renderPriceChart('modalPriceChart', modalChart, datasets, { showLegend: false });
     }
 
     async function loadCurrentPrices() {
@@ -469,18 +417,26 @@
         return '';
     }
 
+    function formatRelativeTime(date) {
+        const diffSec = Math.round((date.getTime() - Date.now()) / 1000);
+        if (typeof Intl !== 'undefined' && Intl.RelativeTimeFormat) {
+            const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+            const absSec = Math.abs(diffSec);
+            if (absSec < 60) return rtf.format(diffSec, 'second');
+            if (absSec < 3600) return rtf.format(Math.round(diffSec / 60), 'minute');
+            if (absSec < 86400) return rtf.format(Math.round(diffSec / 3600), 'hour');
+            return rtf.format(Math.round(diffSec / 86400), 'day');
+        }
+        return date.toLocaleDateString() + ' ' + date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+
     function getLastUpdatedHtml(lastUpdatedISO) {
         if (!lastUpdatedISO) return '';
         try {
             const date = new Date(lastUpdatedISO);
             if (!isNaN(date.getTime())) {
-                if (window.dateFns) {
-                    const distance = dateFns.formatDistanceToNow(date, { addSuffix: true });
-                    return `<div class="text-secondary small mt-1" style="font-size: 0.65rem;">Updated ${distance}</div>`;
-                } else {
-                    const dateStr = date.toLocaleDateString() + ' ' + date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-                    return `<div class="text-secondary small mt-1" style="font-size: 0.65rem;">Updated ${dateStr}</div>`;
-                }
+                const distance = escapeHtml(formatRelativeTime(date));
+                return `<div class="text-secondary small mt-1" style="font-size: 0.65rem;">Updated ${distance}</div>`;
             }
         } catch (e) {
             console.error('Date parsing error', e);
@@ -805,15 +761,7 @@
     }
     
     function displayPriceChart(history, selectedFuelType) {
-        const ctx = document.getElementById('priceChart').getContext('2d');
-        
-        if (priceChart) {
-            priceChart.destroy();
-        }
-        
-        // Group data by station_id and fuel_type
         const groups = {};
-        
         history.forEach(item => {
             const key = `${item.station_id}_${item.fuel_type}`;
             if (!groups[key]) {
@@ -823,88 +771,22 @@
                     data: []
                 };
             }
-            groups[key].data.push({
-                x: new Date(item.time),
-                y: item.price
-            });
+            groups[key].data.push({ x: new Date(item.time), y: item.price });
         });
 
-        const colors = [
-            'rgb(59, 130, 246)', 'rgb(239, 68, 68)', 'rgb(34, 197, 94)',
-            'rgb(245, 158, 11)', 'rgb(168, 85, 247)', 'rgb(236, 72, 153)',
-            'rgb(20, 184, 166)', 'rgb(249, 115, 22)'
-        ];
-        
         const datasets = Object.values(groups).map((group, index) => ({
             label: group.label,
             data: group.data,
-            borderColor: colors[index % colors.length],
-            backgroundColor: colors[index % colors.length].replace('rgb', 'rgba').replace(')', ', 0.1)'),
+            borderColor: CHART_COLORS[index % CHART_COLORS.length],
+            backgroundColor: CHART_COLORS[index % CHART_COLORS.length].replace('rgb', 'rgba').replace(')', ', 0.1)'),
             borderWidth: 2,
             tension: 0.4,
             fill: false
         }));
-        
-        priceChart = new Chart(ctx, {
-            type: 'line',
-            data: {
-                datasets: datasets
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                interaction: {
-                    mode: 'index',
-                    intersect: false
-                },
-                plugins: {
-                    legend: {
-                        display: true,
-                        position: 'bottom',
-                        labels: {
-                            color: '#f1f5f9',
-                            boxWidth: 12,
-                            padding: 15
-                        }
-                    },
-                    tooltip: {
-                        callbacks: {
-                            label: function(context) {
-                                return `${context.dataset.label}: ${context.parsed.y.toFixed(1)}¢`;
-                            }
-                        }
-                    }
-                },
-                scales: {
-                    x: {
-                        type: 'time',
-                        time: {
-                            unit: 'day',
-                            displayFormats: {
-                                day: 'MMM d'
-                            }
-                        },
-                        grid: {
-                            color: '#334155'
-                        },
-                        ticks: {
-                            color: '#94a3b8'
-                        }
-                    },
-                    y: {
-                        display: true,
-                        grid: {
-                            color: '#334155'
-                        },
-                        ticks: {
-                            color: '#94a3b8',
-                            callback: function(value) {
-                                return value.toFixed(1) + '¢';
-                            }
-                        }
-                    }
-                }
-            }
+
+        priceChart = renderPriceChart('priceChart', priceChart, datasets, {
+            showLegend: true,
+            legendPosition: 'bottom'
         });
     }
     

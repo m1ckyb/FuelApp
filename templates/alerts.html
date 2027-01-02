@@ -97,6 +97,19 @@
     let alerts = [];
 
     document.addEventListener('DOMContentLoaded', function() {
+        const tbody = document.getElementById('alertsTableBody');
+        tbody.addEventListener('change', function(e) {
+            const toggle = e.target.closest('.toggle-alert-input');
+            if (toggle) {
+                toggleAlert(parseInt(toggle.dataset.alertId, 10), toggle.checked);
+            }
+        });
+        tbody.addEventListener('click', function(e) {
+            const deleteBtn = e.target.closest('.delete-alert-btn');
+            if (deleteBtn) {
+                deleteAlert(parseInt(deleteBtn.dataset.alertId, 10));
+            }
+        });
         loadStations();
         loadAlerts();
     });
@@ -171,13 +184,13 @@
                 <td><span class="fw-bold text-accent">+${alert.threshold.toFixed(1)}¢</span></td>
                 <td>
                     <div class="form-check form-switch">
-                        <input class="form-check-input" type="checkbox" ${alert.enabled ? 'checked' : ''} 
-                               onchange="toggleAlert(${alert.id}, this.checked)">
+                        <input class="form-check-input toggle-alert-input" type="checkbox"
+                               data-alert-id="${escapeHtml(alert.id)}" ${alert.enabled ? 'checked' : ''}>
                         <label class="form-check-label small">${alert.enabled ? 'Enabled' : 'Disabled'}</label>
                     </div>
                 </td>
                 <td class="text-end pe-4">
-                    <button class="btn btn-sm btn-outline-danger" onclick="deleteAlert(${alert.id})">
+                    <button class="btn btn-sm btn-outline-danger delete-alert-btn" data-alert-id="${escapeHtml(alert.id)}">
                         <i class="bi bi-trash"></i>
                     </button>
                 </td>

@@ -219,7 +219,9 @@ class MQTTClient:
             if result['connected']:
                 return True, "Successfully connected to broker"
             else:
-                return False, result['error']
+                _LOGGER.warning("MQTT connection test failed for %s:%s: %s", broker, port, result['error'])
+                return False, "Failed to connect to MQTT broker"
                 
         except Exception as e:
-            return False, str(e)
+            _LOGGER.warning("MQTT connection test exception for %s:%s: %s", broker, port, e)
+            return False, "Failed to connect to MQTT broker"

@@ -137,18 +137,24 @@ stations:
 
 ## Development
 
+### Versioning
+This project uses [Calendar Versioning (CalVer)](https://calver.org/) in `YYYY.M.MICRO` format (e.g., `2027.1.0`, tagged as `v2027.1.0`).
+
 ### Project Structure
 ```
 FuelApp/
 ├── app/
 │   ├── config.py          # Configuration & SQLite DB handling
-│   ├── data.py            # API fetching & InfluxDB writing
-│   ├── main.py           # Background worker & scheduler
-│   ├── mqtt.py           # Home Assistant MQTT integration
+│   ├── data.py            # API fetching & InfluxDB read/write
+│   ├── ha.py              # Home Assistant Lovelace card generator
+│   ├── main.py            # Background worker & scheduler
+│   ├── mqtt.py            # Home Assistant MQTT integration
 │   ├── notifications.py   # Discord notification logic
-│   └── web.py            # Flask Web UI & API
+│   ├── security.py        # SSRF, WebAuthn, and input validation helpers
+│   └── web.py             # Flask Web UI & API
 ├── run.py                 # Application entry point
 ├── templates/             # Jinja2 HTML templates
+├── tests/                 # Pytest unit and integration test suite
 ├── scripts/               # Maintenance and helper scripts
 └── Dockerfile             # Alpine-based multi-stage build
 ```

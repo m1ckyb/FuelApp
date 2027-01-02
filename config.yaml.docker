@@ -10,10 +10,8 @@ influxdb:
   bucket: "fuel_prices"
 
 # Fuel Station Configuration
-stations:
-  # List of station IDs to monitor
-  # You can find station IDs from the NSW FuelCheck app or API
-  # Example stations - update these with your preferred stations
+stations: []
+  # List of station IDs to monitor (add stations via the Web UI)
 
 # Polling interval in minutes (default: 60)
 poll_interval: 60

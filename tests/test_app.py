@@ -434,3 +434,254 @@ def test_mqtt_v2_callbacks_and_discovery(tmp_path):
     mqtt_client._on_connect(mqtt_client.client, None, None, fail_rc, None)
     assert mqtt_client.connected is False
 
+
+# --- Audit Regression & Security Hardening Tests ---
+
+
+def test_fresh_yaml_with_null_stations_boots_and_validates(tmp_path):
+    yaml_file = tmp_path / "config.yaml"
+    yaml_file.write_text(
+        "influxdb:\n"
+        "  url: 'http://influxdb:8086'\n"
+        "  token: 'tok'\n"
+        "  org: 'fuelapp'\n"
+        "  bucket: 'fuel_prices'\n"
+        "stations:\n"
+        "  # commented out on fresh install\n"
+        "poll_interval: 60\n"
+    )
+    cfg = Config(db_path=str(tmp_path / "fresh.db"))
+    assert cfg.load_from_file(str(yaml_file)) is True
+    assert cfg.stations == []
+    assert cfg.validate() is True
+    assert (tmp_path / "fresh.db").exists()
+
+
+def test_delete_station_cascades_alerts_and_atomic_set_settings(tmp_path):
+    db = ConfigDatabase(str(tmp_path / "cascade.db"))
+    assert db.connect() is True
+    assert db.add_station(350, ["P98"], "NSW", 0.0) is True
+    assert db.add_alert(350, "P98", 5.0) is True
+    assert len(db.get_alerts()) == 1
+
+    assert db.delete_station(350) is True
+    assert db.get_stations() == []
+    assert db.get_alerts() == []
+
+    assert db.set_settings({"poll_interval": "30", "timezone": "Australia/Sydney"}) is True
+    assert db.get_setting("poll_interval") == "30"
+    assert db.get_setting("timezone") == "Australia/Sydney"
+    db.close()
+
+
+def test_security_validators_block_cli_flags_metadata_and_xss():
+    from app.security import (
+        get_expected_webauthn_origin,
+        is_valid_http_url,
+        is_valid_mqtt_broker,
+        sanitize_webauthn_transports,
+    )
+
+    # Leading hyphens rejected for Flux/CLI safety
+    assert is_safe_influx_identifier("--help") is False
+    assert is_safe_influx_identifier("-t") is False
+    assert is_safe_influx_identifier("fuel_prices-1") is True
+
+    # Link-local metadata IPs blocked for HTTP & MQTT
+    assert is_valid_http_url("http://169.254.169.254/latest/meta-data") is False
+    assert is_valid_http_url("http://influxdb:8086") is True
+    assert is_valid_mqtt_broker("169.254.169.254") is False
+    assert is_valid_mqtt_broker("bad host name") is False
+    assert is_valid_mqtt_broker("-flag") is False
+    assert is_valid_mqtt_broker("192.168.1.100") is True
+    assert is_valid_mqtt_broker("mqtt.local") is True
+
+    # WebAuthn origin must match RP ID or subdomain
+    assert get_expected_webauthn_origin("https://fuel.example.com/", "example.com") == "https://fuel.example.com"
+    assert get_expected_webauthn_origin("https://evil.com/", "example.com") is None
+    assert get_expected_webauthn_origin("https://notexample.com/", "example.com") is None
+
+    # WebAuthn transports allowlist strips XSS payloads
+    assert sanitize_webauthn_transports(["internal", "<img src=x onerror=alert(1)>", "usb"]) == [
+        "internal",
+        "usb",
+    ]
+
+
+def test_influx_reader_groups_rebrands_filters_ids_and_downsamples():
+    reader = InfluxDBReader()
+    mock_client = MagicMock()
+    mock_query_api = MagicMock()
+    mock_query_api.query.return_value = []
+    mock_client.query_api.return_value = mock_query_api
+    reader._client = mock_client
+    reader._sig = ("http://localhost:8086", "tok", "org")
+
+    reader.get_current_and_recent_prices(
+        "http://localhost:8086",
+        "tok",
+        "org",
+        "fuel_prices",
+        stations_list=[{"station_id": 350, "au_state": "NSW", "discount": 0.0}],
+    )
+    current_flux = mock_query_api.query.call_args[0][0]
+    assert 'group(columns: ["station_id", "fuel_type"])' in current_flux
+    assert 'r.station_id == "350"' in current_flux
+    assert 'r.station_id == "0"' in current_flux
+    assert "limit(n: 5)" in current_flux
+
+    # >30d with fuel_type filter still downsamples when station_id is None
+    reader.get_price_history("http://localhost:8086", "tok", "org", "fuel_prices", days=90, fuel_type="P98")
+    hist_flux = mock_query_api.query.call_args[0][0]
+    assert "aggregateWindow(every: 6h, fn: mean, createEmpty: false)" in hist_flux
+
+    # >60d single-station query uses 1h downsampling
+    reader.get_price_history("http://localhost:8086", "tok", "org", "fuel_prices", days=90, station_id=350, fuel_type="P98")
+    single_flux = mock_query_api.query.call_args[0][0]
+    assert "aggregateWindow(every: 1h, fn: mean, createEmpty: false)" in single_flux
+
+
+def test_fuelapp_write_failure_retains_cache_and_triggers_discord_alert(tmp_path):
+    cfg = Config(db_path=str(tmp_path / "retry.db"))
+    cfg.data_dir = str(tmp_path)
+    cfg.discord_webhook_url = "https://discord.com/api/webhooks/123456/token"
+    cfg.discord_price_threshold = 5.0
+    cfg.save_to_database()
+    cfg.db.add_station(100, ["P98"], "NSW", 0.0)
+    cfg.load_from_database()
+
+    with patch("app.main.MQTTClient") as mock_mqtt_cls:
+        mock_mqtt_cls.return_value = MagicMock(connected=False)
+        app = FuelApp(cfg)
+        app.connected = True
+        app.writer = MagicMock()
+        app.writer.write_fuel_prices.return_value = False  # Simulate transient InfluxDB failure
+        app.notifications = MagicMock()
+        app.notifications.webhook_url = cfg.discord_webhook_url
+
+        app.last_prices = {(100, "P98"): 200.0}
+        station_obj = SimpleNamespace(code=100, name="BP Test", address="1 Rd", brand="BP", au_state="NSW")
+        price_obj = SimpleNamespace(station_code=100, fuel_type="P98", price=210.0, last_updated=None)
+        app.fetcher = MagicMock()
+        app.fetcher.fetch_station_price_data.return_value = StationPriceData(
+            stations={100: station_obj},
+            prices={(100, "P98"): price_obj},
+        )
+
+        app.fetch_and_store()
+        # Cache must NOT advance when InfluxDB write failed
+        assert app.last_prices[(100, "P98")] == 200.0
+        # Discord alert still triggered for +10c increase (>= 5c global threshold)
+        app.notifications.send_notification.assert_called_once()
+
+
+def test_tas_lookup_cache_fetches_second_tas_station(web_client):
+    client, _ = web_client
+    _create_and_login(client)
+
+    tas_1 = SimpleNamespace(code=1001, name="TAS One", au_state="TAS")
+    tas_2 = SimpleNamespace(code=1002, name="TAS Two", au_state="TAS")
+    p1 = SimpleNamespace(station_code=1001, fuel_type="U91", price=190.0)
+    p2 = SimpleNamespace(station_code=1002, fuel_type="P98", price=210.0)
+
+    first_res = StationPriceData(stations={1001: tas_1, 1002: tas_2}, prices={(1001, "U91"): p1})
+    second_res = StationPriceData(stations={1001: tas_1, 1002: tas_2}, prices={(1002, "P98"): p2})
+
+    with patch.object(web_module.fetcher, "fetch_station_price_data", side_effect=[first_res, second_res]) as mock_fetch:
+        r1 = client.get("/api/stations/lookup?station_id=1001")
+        assert r1.status_code == 200
+        assert r1.get_json()["available_fuel_types"] == ["U91"]
+
+        # Second TAS station was in stations map from ref data, but had no cached prices -> must fetch
+        r2 = client.get("/api/stations/lookup?station_id=1002")
+        assert r2.status_code == 200
+        assert r2.get_json()["available_fuel_types"] == ["P98"]
+        assert mock_fetch.call_count == 2
+
+
+def test_logout_post_only_and_password_change_rotates_session_token(web_client):
+    client, cfg = web_client
+    _create_and_login(client)
+
+    # GET /logout must be rejected (prevents logout CSRF)
+    assert client.get("/logout").status_code == 405
+
+    user_before = cfg.db.get_user_by_username("admin")
+    old_token = user_before["session_token"]
+    assert old_token
+
+    # Password update rotates session_token and keeps current client logged in
+    r = client.put("/api/config/password", json={"current_password": "strongpassword", "new_password": "newstrongpassword2"})
+    assert r.status_code == 200
+    user_after = cfg.db.get_user_by_username("admin")
+    assert user_after["session_token"] != old_token
+
+    # Old composite ID is rejected by load_user
+    assert web_module.load_user(f"{user_before['id']}:{old_token}") is None
+    assert web_module.load_user(f"{user_after['id']}:{user_after['session_token']}") is not None
+
+    # POST /logout succeeds
+    assert client.post("/logout").status_code == 302
+
+
+def test_webauthn_credentials_filters_xss_transports_and_restore_blocks_symlinks_and_zipbomb(web_client, monkeypatch):
+    client, cfg = web_client
+    _create_and_login(client)
+
+    # Insert a malicious transport payload directly into SQLite to verify read-side defense-in-depth
+    user = cfg.db.get_user_by_username("admin")
+    cfg.db.add_credential(user["id"], b"\x01\x02", b"pk", 1, '["usb", "<img src=x onerror=alert(1)>"]')
+    r = client.get("/api/webauthn/credentials")
+    assert r.status_code == 200
+    assert r.get_json()["credentials"][0]["transports"] == ["usb"]
+
+    # Reject symlink inside restore archive
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zi = zipfile.ZipInfo("evil_link")
+        zi.create_system = 3  # Unix
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "/etc/passwd")
+    buf.seek(0)
+    r = client.post("/api/restore", data={"file": (buf, "symlink.zip")}, content_type="multipart/form-data")
+    assert r.status_code == 400
+    assert "symlink" in r.get_json()["error"].lower()
+
+    # Reject oversized uncompressed archive (zip bomb protection)
+    monkeypatch.setattr(web_module, "_MAX_RESTORE_UNCOMPRESSED_BYTES", 1024)
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big.bin", b"A" * 4096)
+    bomb_buf.seek(0)
+    r = client.post("/api/restore", data={"file": (bomb_buf, "bomb.zip")}, content_type="multipart/form-data")
+    assert r.status_code == 400
+    assert "size" in r.get_json()["error"].lower()
+
+
+def test_alerts_crud_ha_card_validation_and_mqtt_ssrf(web_client):
+    client, cfg = web_client
+    _create_and_login(client)
+
+    cfg.db.add_station(350, ["P98"], "NSW", 0.0, station_name="Shell Sydney")
+
+    # Alerts CRUD
+    assert client.post("/api/alerts", json={"station_id": 350, "fuel_type": "P98", "threshold": 5.0}).status_code == 201
+    alerts = client.get("/api/alerts").get_json()["alerts"]
+    assert len(alerts) == 1
+    aid = alerts[0]["id"]
+    assert client.put(f"/api/alerts/{aid}/toggle", json={"enabled": False}).status_code == 200
+    assert client.get("/api/alerts").get_json()["alerts"][0]["enabled"] is False
+    assert client.delete(f"/api/alerts/{aid}").status_code == 200
+    assert client.get("/api/alerts").get_json()["alerts"] == []
+
+    # HA card generator validates fuel_type
+    assert client.post("/api/ha/generate-card", json={"fuel_type": "INVALID\ninjected: true"}).status_code == 400
+    r_ok = client.post("/api/ha/generate-card", json={"fuel_type": "P98"})
+    assert r_ok.status_code == 200
+    assert "sensor.shell_sydney_p98_price" in r_ok.get_json()["yaml"]
+
+    # MQTT test blocks link-local metadata IP
+    r_ssrf = client.post("/api/config/mqtt/test", json={"mqtt_broker": "169.254.169.254", "mqtt_port": 1883})
+    assert r_ssrf.status_code == 400
+
+

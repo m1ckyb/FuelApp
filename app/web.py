@@ -7,23 +7,24 @@ import logging
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
 import zipfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict, Any
-from urllib.parse import urlparse
+from typing import Optional, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
 from flask import Flask, render_template, request, jsonify, send_file, redirect, url_for, session
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask_wtf.csrf import CSRFProtect
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
-import webauthn
 from webauthn import (
     generate_registration_options,
     verify_registration_response,
@@ -32,29 +33,39 @@ from webauthn import (
     options_to_json,
     base64url_to_bytes,
 )
-from webauthn.helpers import (
-    bytes_to_base64url,
-)
 from webauthn.helpers.structs import (
-    AuthenticatorAttachment,
     AuthenticatorSelectionCriteria,
     ResidentKeyRequirement,
     UserVerificationRequirement,
-    RegistrationCredential,
-    AuthenticationCredential,
 )
 
 from .config import Config, ALLOWED_FUEL_TYPES, setup_logging
-from .data import FuelDataFetcher, InfluxDBReader, is_safe_influx_identifier
+from .data import FuelDataFetcher, InfluxDBReader, StationPriceData, is_safe_influx_identifier
+from .ha import generate_ha_card_yaml, ha_slugify
 from .mqtt import MQTTClient
 from .notifications import DiscordClient, is_valid_discord_webhook_url
+from .security import (
+    get_expected_webauthn_origin,
+    is_valid_http_url as _is_valid_http_url,
+    is_valid_mqtt_broker,
+    sanitize_webauthn_transports,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-# Worker-scoped InfluxDB reader and short TTL cache for upstream station lookups
+# Worker-scoped InfluxDB reader (thread-local pools) and thread-safe caches/locks
 influx_reader = InfluxDBReader()
+_config_lock = threading.RLock()
+_lookup_cache_lock = threading.Lock()
 _LOOKUP_CACHE_TTL = 300  # 5 minutes
 _lookup_cache: dict[str, Any] = {'data': None, 'fetched_at': 0.0}
+_has_users: bool = False
+_applied_tz: str = ""
+_applied_log_level: str = ""
+
+_MAX_RESTORE_FILES = 5000
+_MAX_RESTORE_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MB
+_INFLUX_CLI_TIMEOUT = 120  # seconds
 
 
 def _compute_trend(current_val: float, price_history: list[float]) -> str:
@@ -67,28 +78,12 @@ def _compute_trend(current_val: float, price_history: list[float]) -> str:
     return 'stable'
 
 
-def _is_valid_http_url(url: str) -> bool:
-    """Validate that a URL uses http/https and cannot be misinterpreted as a CLI flag."""
-    if not url or not isinstance(url, str):
-        return False
-    stripped = url.strip()
-    if stripped.startswith('-'):
-        return False
-    try:
-        parsed = urlparse(stripped)
-        return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
-    except Exception:
-        return False
-
-
 def _check_rate_limit(key: str, max_attempts: int = 5, window_seconds: int = 60) -> bool:
     """Check if a rate limit has been exceeded. Returns True if allowed."""
     if config and config.db:
         return config.db.check_rate_limit(key, max_attempts, window_seconds)
     return True
 
-
-from flask_wtf.csrf import CSRFProtect
 
 app = Flask(__name__, template_folder='../templates')
 csrf = CSRFProtect(app)
@@ -101,21 +96,37 @@ login_manager.login_message_category = "info"
 config: Optional[Config] = None
 fetcher: Optional[FuelDataFetcher] = None
 
+
 class User(UserMixin):
-    """User class for Flask-Login."""
-    def __init__(self, user_id, username):
+    """User class for Flask-Login with rotatable session token support."""
+    def __init__(self, user_id: int, username: str, session_token: str = ""):
         self.id = user_id
         self.username = username
+        self.session_token = session_token or ""
+
+    def get_id(self) -> str:
+        return f"{self.id}:{self.session_token}"
+
 
 @login_manager.user_loader
-def load_user(user_id):
-    """Load user by ID."""
-    if not config or not config.db:
+def load_user(user_id_str: str):
+    """Load user by composite ID ('<id>:<session_token>') and validate token."""
+    if not config or not config.db or not user_id_str:
         return None
-    user_data = config.db.get_user(int(user_id))
-    if user_data:
-        return User(user_data['id'], user_data['username'])
-    return None
+    try:
+        if ":" in user_id_str:
+            uid_part, token_part = user_id_str.split(":", 1)
+        else:
+            uid_part, token_part = user_id_str, ""
+        user_data = config.db.get_user(int(uid_part))
+    except (ValueError, TypeError):
+        return None
+    if not user_data:
+        return None
+    db_token = user_data.get('session_token') or ""
+    if db_token and not secrets.compare_digest(db_token, token_part):
+        return None
+    return User(user_data['id'], user_data['username'], db_token)
 
 
 @login_manager.unauthorized_handler
@@ -124,6 +135,14 @@ def unauthorized():
     if request.path.startswith('/api/'):
         return jsonify({'error': 'Unauthorized'}), 401
     return redirect(url_for('login'))
+
+
+@app.errorhandler(413)
+def handle_413(error):
+    """Handle request-entity-too-large errors with JSON for API requests."""
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'Uploaded file exceeds maximum allowed size'}), 413
+    return "Request Entity Too Large", 413
 
 
 @app.errorhandler(500)
@@ -142,6 +161,9 @@ def add_headers(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    response.headers['Permissions-Policy'] = 'geolocation=(), microphone=(), camera=()'
+    if os.environ.get('FORCE_HTTPS') or os.environ.get('REVERSE_PROXY'):
+        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
     response.headers['Content-Security-Policy'] = (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
@@ -165,19 +187,22 @@ def create_app():
     
     # Load configuration
     config = Config()
+    db_existed = Path(config.db_path).exists()
     
     # Try loading from default file locations
     config_path = os.getenv('CONFIG_FILE', 'config.yaml')
     config.load_from_file(config_path)
     
-    # Override with environment variables
-    config.load_from_env()
+    # Only populate unset values from env when DB already existed so SQLite stays authoritative
+    config.load_from_env(override=not db_existed)
     
     # Setup logging
     setup_logging(config.log_level)
     _LOGGER.info("Web application logging initialized")
     
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+    # Only trust reverse-proxy forwarding headers when explicitly running behind a proxy
+    if os.environ.get('REVERSE_PROXY', '').lower() in ('1', 'true', 'yes'):
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
     login_manager.init_app(app)
     init_app(config)
     return app
@@ -185,28 +210,37 @@ def create_app():
 
 def init_app(config_obj: Config):
     """Initialize the Flask app with configuration."""
-    global config, fetcher
-    config = config_obj
-    fetcher = FuelDataFetcher(
-        client_id=config.fuel_api_client_id,
-        client_secret=config.fuel_api_client_secret
-    )
+    global config, fetcher, _has_users, _applied_tz, _applied_log_level
+    with _config_lock:
+        config = config_obj
+        _has_users = False
+        fetcher = FuelDataFetcher(
+            client_id=config.fuel_api_client_id,
+            client_secret=config.fuel_api_client_secret
+        )
 
-    # Set timezone for the process
-    if config.timezone:
-        os.environ['TZ'] = config.timezone
-        if hasattr(time, 'tzset'):
-            time.tzset()
-        _LOGGER.info("Web app timezone set to %s", config.timezone)
+        # Reset lookup cache when re-initializing (e.g. in tests)
+        with _lookup_cache_lock:
+            _lookup_cache['data'] = None
+            _lookup_cache['fetched_at'] = 0.0
 
-    # Configure secret key from data_dir
+        # Set timezone for the process
+        if config.timezone:
+            os.environ['TZ'] = config.timezone
+            if hasattr(time, 'tzset'):
+                time.tzset()
+            _applied_tz = config.timezone
+            _LOGGER.info("Web app timezone set to %s", config.timezone)
+        _applied_log_level = (config.log_level or "INFO").upper()
+
+    # Configure secret key from data_dir with restrictive 0o600 permissions
     secret_key = os.environ.get('FLASK_SECRET_KEY')
     if not secret_key:
         secret_file = Path(config.data_dir) / '.flask_secret'
         try:
             import fcntl
-            # Open or create the file with lock
-            with open(secret_file, 'a+') as f:
+            fd = os.open(secret_file, os.O_CREAT | os.O_RDWR, 0o600)
+            with os.fdopen(fd, 'r+') as f:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 f.seek(0)
                 content = f.read().strip()
@@ -215,10 +249,11 @@ def init_app(config_obj: Config):
                 else:
                     secret_key = secrets.token_hex(32)
                     f.write(secret_key)
-                    try:
-                        os.chmod(secret_file, 0o600)
-                    except Exception:
-                        pass
+                    f.flush()
+            try:
+                os.chmod(secret_file, 0o600)
+            except Exception:
+                pass
         except Exception as e:
             _LOGGER.warning("Error with file locking for Flask secret: %s. Using fallback.", e)
             if secret_file.exists():
@@ -232,6 +267,7 @@ def init_app(config_obj: Config):
     app.config['SECRET_KEY'] = secret_key
     app.config['SESSION_COOKIE_SAMESITE'] = 'Strict'
     app.config['SESSION_COOKIE_HTTPONLY'] = True
+    app.config['MAX_CONTENT_LENGTH'] = int(os.environ.get('MAX_UPLOAD_MB', '100')) * 1024 * 1024
     if os.environ.get('FORCE_HTTPS') or os.environ.get('REVERSE_PROXY'):
         app.config['SESSION_COOKIE_SECURE'] = True
 
@@ -241,33 +277,48 @@ def init_app(config_obj: Config):
 
 
 def refresh_config_and_fetcher():
-    """Reload configuration from database and update fetcher credentials."""
-    global config, fetcher
-    if config and config.db:
-        try:
-            config.load_from_database()
-            if fetcher:
-                fetcher.client_id = config.fuel_api_client_id
-                fetcher.client_secret = config.fuel_api_client_secret
-        except Exception as e:
-            _LOGGER.error("Failed to refresh configuration: %s", e)
-    return config, fetcher
+    """Thread-safely reload configuration from database and apply dynamic runtime updates."""
+    global config, fetcher, _applied_tz, _applied_log_level
+    with _config_lock:
+        if config and config.db:
+            try:
+                config.load_from_database()
+                if fetcher:
+                    fetcher.client_id = config.fuel_api_client_id
+                    fetcher.client_secret = config.fuel_api_client_secret
+                if config.timezone and config.timezone != _applied_tz:
+                    os.environ['TZ'] = config.timezone
+                    if hasattr(time, 'tzset'):
+                        time.tzset()
+                    _applied_tz = config.timezone
+                new_level = (config.log_level or "INFO").upper()
+                if new_level != _applied_log_level:
+                    numeric = getattr(logging, new_level, None)
+                    if isinstance(numeric, int):
+                        logging.getLogger().setLevel(numeric)
+                        _applied_log_level = new_level
+            except Exception as e:
+                _LOGGER.error("Failed to refresh configuration: %s", e)
+        return config, fetcher
 
 
 @app.before_request
 def check_auth():
     """Check if the user is authenticated or if setup is required."""
+    global _has_users
     if request.endpoint == 'healthz':
         return
 
     if not config or not config.auth_enabled:
         return
     
-    # Check if we have any users. If not, redirect to setup
-    if config.db and config.db.get_user_count() == 0:
-        if request.endpoint not in ('setup', 'static', 'healthz'):
-            return redirect(url_for('setup'))
-        return
+    # Cache once at least one user exists to avoid a COUNT(*) query on every HTTP request
+    if not _has_users and config.db:
+        if config.db.get_user_count() == 0:
+            if request.endpoint not in ('setup', 'static', 'healthz'):
+                return redirect(url_for('setup'))
+            return
+        _has_users = True
 
     # Normal auth check
     if not current_user.is_authenticated:
@@ -329,7 +380,10 @@ def setup():
         user_id = config.db.create_first_user(username, password_hash)
         
         if user_id:
-            user = User(user_id, username)
+            global _has_users
+            _has_users = True
+            user_data = config.db.get_user(user_id)
+            user = User(user_id, username, (user_data or {}).get('session_token', ''))
             session.clear()
             login_user(user)
             return redirect(url_for('index'))
@@ -344,6 +398,9 @@ def setup():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     """Login page."""
+    if not config or not config.db:
+        return render_template('login.html', error="Database not initialized"), 500
+
     if current_user.is_authenticated:
         return redirect(url_for('index'))
         
@@ -357,11 +414,11 @@ def login():
         if not _check_rate_limit(f'login:ip:{ip}', max_attempts=20, window_seconds=60):
             return render_template('login.html', error="Too many login attempts. Please try again later.")
         
-        password = request.form.get('password')
+        password = request.form.get('password') or ''
         
         user_data = config.db.get_user_by_username(username)
         if user_data and check_password_hash(user_data['password_hash'], password):
-            user = User(user_data['id'], user_data['username'])
+            user = User(user_data['id'], user_data['username'], user_data.get('session_token', ''))
             session.clear()
             login_user(user, remember=True)
             return redirect(url_for('index'))
@@ -371,11 +428,12 @@ def login():
     return render_template('login.html')
 
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 @login_required
 def logout():
-    """Logout the current user."""
+    """Logout the current user (POST-only with CSRF protection)."""
     logout_user()
+    session.clear()
     return redirect(url_for('login'))
 
 
@@ -432,10 +490,15 @@ def webauthn_register_complete():
     if not isinstance(credential_data, dict):
         return jsonify({'error': 'Invalid JSON payload'}), 400
 
+    expected_origin = get_expected_webauthn_origin(request.host_url, config.webauthn_rp_id)
+    if not expected_origin:
+        _LOGGER.warning("WebAuthn registration origin %s does not match RP ID %s", request.host_url, config.webauthn_rp_id)
+        return jsonify({'error': 'Origin does not match configured RP ID'}), 400
+
     try:
         registration_verification = verify_registration_response(
             credential=credential_data,
-            expected_origin=request.host_url.rstrip('/'),
+            expected_origin=expected_origin,
             expected_rp_id=config.webauthn_rp_id,
             expected_challenge=base64url_to_bytes(json.loads(options_json)['challenge']),
         )
@@ -443,13 +506,18 @@ def webauthn_register_complete():
         _LOGGER.warning("WebAuthn registration verification failed: %s", exc)
         return jsonify({'error': 'Passkey verification failed'}), 400
     
+    # Sanitize client-supplied transports against W3C enum allowlist (prevents stored XSS)
+    safe_transports = sanitize_webauthn_transports(
+        (credential_data.get('response') or {}).get('transports', [])
+    )
+
     # Save credential to database
     success = config.db.add_credential(
         user_id=current_user.id,
         credential_id=registration_verification.credential_id,
         public_key=registration_verification.credential_public_key,
         sign_count=registration_verification.sign_count,
-        transports=json.dumps(credential_data.get('response', {}).get('transports', []))
+        transports=json.dumps(safe_transports)
     )
     
     if success:
@@ -511,10 +579,15 @@ def webauthn_login_complete():
         _LOGGER.warning("WebAuthn credential not found")
         return jsonify({'error': 'Credential not found'}), 404
         
+    expected_origin = get_expected_webauthn_origin(request.host_url, config.webauthn_rp_id)
+    if not expected_origin:
+        _LOGGER.warning("WebAuthn login origin %s does not match RP ID %s", request.host_url, config.webauthn_rp_id)
+        return jsonify({'error': 'Origin does not match configured RP ID'}), 400
+
     try:
         authentication_verification = verify_authentication_response(
             credential=credential_dict,
-            expected_origin=request.host_url.rstrip('/'),
+            expected_origin=expected_origin,
             expected_rp_id=config.webauthn_rp_id,
             expected_challenge=base64url_to_bytes(json.loads(options_json)['challenge']),
             credential_public_key=db_credential['public_key'],
@@ -533,7 +606,7 @@ def webauthn_login_complete():
     # Login user (clear session first to prevent session fixation)
     user_data = config.db.get_user(db_credential['user_id'])
     if user_data:
-        user = User(user_data['id'], user_data['username'])
+        user = User(user_data['id'], user_data['username'], user_data.get('session_token', ''))
         session.clear()
         login_user(user, remember=True)
         return jsonify({'message': 'Logged in successfully'}), 200
@@ -549,13 +622,19 @@ def webauthn_credentials():
         return jsonify({'error': 'Database not initialized'}), 500
         
     credentials = config.db.get_credentials_by_user(current_user.id)
-    # Convert binary credential_id to hex for easier transport
+    # Convert binary credential_id to hex and filter transports on read (defense-in-depth)
     result = []
     for cred in credentials:
+        raw_transports = []
+        if cred['transports']:
+            try:
+                raw_transports = json.loads(cred['transports'])
+            except Exception:
+                raw_transports = []
         result.append({
             'id': cred['credential_id'].hex(),
             'sign_count': cred['sign_count'],
-            'transports': json.loads(cred['transports']) if cred['transports'] else []
+            'transports': sanitize_webauthn_transports(raw_transports)
         })
     return jsonify({'credentials': result})
 
@@ -577,9 +656,12 @@ def webauthn_delete_credential(credential_id_hex):
 @app.route('/api/config/password', methods=['PUT'])
 @login_required
 def update_password():
-    """Update user password."""
+    """Update user password, rotating session token to invalidate other sessions."""
     if not config or not config.db:
         return jsonify({'error': 'Database not initialized'}), 500
+
+    if not _check_rate_limit(f'password_change:{current_user.id}', max_attempts=5, window_seconds=300):
+        return jsonify({'error': 'Too many password change attempts. Please try again later.'}), 429
         
     data = request.get_json(silent=True) or {}
     current_password = data.get('current_password')
@@ -597,6 +679,13 @@ def update_password():
         
     password_hash = generate_password_hash(new_password)
     if config.db.update_password(current_user.id, password_hash):
+        refreshed = config.db.get_user(current_user.id)
+        if refreshed:
+            session.clear()
+            login_user(
+                User(refreshed['id'], refreshed['username'], refreshed.get('session_token', '')),
+                remember=True,
+            )
         return jsonify({'message': 'Password updated successfully'}), 200
     else:
         return jsonify({'error': 'Failed to update password'}), 500
@@ -638,17 +727,36 @@ def lookup_station():
     if not station_id:
         return jsonify({'error': 'station_id is required'}), 400
         
-    # Reuse cached NSW/TAS lookup data for 5 minutes to avoid repeated bulk API fetches
+    # Reuse cached lookup data for 5 minutes (thread-safe).
+    # Note: TAS reference data lists all TAS stations, but TAS prices are fetched per station,
+    # so only treat a TAS station as a cache hit if its prices are already present in the cache.
     now = time.time()
-    data = _lookup_cache['data'] if (now - _lookup_cache['fetched_at'] < _LOOKUP_CACHE_TTL) else None
-    if data is None or station_id not in data.stations:
-        data = ftr.fetch_station_price_data([
+    with _lookup_cache_lock:
+        cached_data = _lookup_cache['data'] if (now - _lookup_cache['fetched_at'] < _LOOKUP_CACHE_TTL) else None
+        cached_station = cached_data.stations.get(station_id) if cached_data else None
+        has_prices = cached_data is not None and any(sid == station_id for sid, _ in cached_data.prices.keys())
+        cache_hit = cached_station is not None and (
+            getattr(cached_station, 'au_state', 'NSW') == 'NSW' or has_prices
+        )
+        data = cached_data if cache_hit else None
+
+    if data is None:
+        fresh = ftr.fetch_station_price_data([
             {'station_id': station_id, 'au_state': 'NSW'},
             {'station_id': station_id, 'au_state': 'TAS'}
         ])
-        if data:
-            _lookup_cache['data'] = data
-            _lookup_cache['fetched_at'] = now
+        if fresh:
+            with _lookup_cache_lock:
+                if _lookup_cache['data'] is not None and (now - _lookup_cache['fetched_at'] < _LOOKUP_CACHE_TTL):
+                    merged = StationPriceData(
+                        stations={**_lookup_cache['data'].stations, **fresh.stations},
+                        prices={**_lookup_cache['data'].prices, **fresh.prices},
+                    )
+                else:
+                    merged = fresh
+                _lookup_cache['data'] = merged
+                _lookup_cache['fetched_at'] = now
+                data = merged
     if not data:
         return jsonify({'error': 'Failed to fetch data'}), 500
         
@@ -677,15 +785,8 @@ def get_stations():
     cfg, _ = refresh_config_and_fetcher()
     if not cfg:
         return jsonify({'error': 'Configuration not loaded'}), 500
-    
-    stations_list = cfg.stations
-    if cfg.db:
-        try:
-            db_stations = cfg.db.get_stations()
-            if db_stations is not None:
-                stations_list = db_stations
-        except Exception as e:
-            _LOGGER.error("Failed to fetch stations from DB: %s", e)
+
+    stations_list = list(cfg.stations)
 
     result = []
     for station in stations_list:
@@ -818,15 +919,8 @@ def get_current_prices():
     if not ftr:
         return jsonify({'error': 'Fetcher not initialized'}), 500
     
-    # Fetch stations from DB if available to avoid stale data
-    stations_list = cfg.stations
-    if cfg.db:
-        try:
-            db_stations = cfg.db.get_stations()
-            if db_stations is not None:
-                stations_list = db_stations
-        except Exception as e:
-            _LOGGER.error("Failed to fetch stations from DB: %s", e)
+    # Stations already refreshed from SQLite by refresh_config_and_fetcher()
+    stations_list = list(cfg.stations) if cfg else []
 
     # Decouple web UI from live API by reading current prices from InfluxDB first
     discounts_by_station = {
@@ -1143,7 +1237,10 @@ def update_config():
 
     # Validate MQTT settings
     if 'mqtt_broker' in data:
-        updates['mqtt_broker'] = str(data['mqtt_broker'] or '').strip()
+        broker_val = str(data['mqtt_broker'] or '').strip()
+        if broker_val and not is_valid_mqtt_broker(broker_val):
+            return jsonify({'error': 'Invalid MQTT broker hostname or IP address'}), 400
+        updates['mqtt_broker'] = broker_val
     
     if 'mqtt_port' in data:
         try:
@@ -1201,10 +1298,9 @@ def update_config():
     if 'webauthn_rp_name' in data:
         updates['webauthn_rp_name'] = str(data['webauthn_rp_name'] or '').strip()
     
-    # Persist only the submitted keys so concurrent workers never clobber unrelated settings
-    for key, value in updates.items():
-        if not cfg.db.set_setting(key, value):
-            return jsonify({'error': 'Failed to save configuration'}), 500
+    # Atomically persist only the submitted keys in one transaction so concurrent workers never clobber settings
+    if updates and not cfg.db.set_settings(updates):
+        return jsonify({'error': 'Failed to save configuration'}), 500
 
     refresh_config_and_fetcher()
     return jsonify({'message': 'Configuration updated successfully'}), 200
@@ -1262,6 +1358,10 @@ def test_mqtt_config():
 
     if not broker:
         return jsonify({'error': 'Broker address is required'}), 400
+
+    broker = str(broker).strip()
+    if not is_valid_mqtt_broker(broker):
+        return jsonify({'error': 'Invalid MQTT broker hostname or IP address'}), 400
         
     try:
         port = int(port)
@@ -1278,157 +1378,30 @@ def test_mqtt_config():
         return jsonify({'error': message}), 400
 
 
-def ha_slugify(text):
-    """Slugify a string for Home Assistant (lowercase, underscores)."""
-    import re
-    text = text.lower()
-    text = re.sub(r'[^a-z0-9\s_]', '', text)
-    text = re.sub(r'\s+', '_', text)
-    return text
-
 @app.route('/api/ha/generate-card', methods=['POST'])
 @login_required
 def generate_ha_card():
     """Generate Home Assistant Lovelace card configuration."""
     try:
-        cfg, ftr = refresh_config_and_fetcher()
+        cfg, _ = refresh_config_and_fetcher()
         if not cfg:
             _LOGGER.error("Configuration not loaded in generate_ha_card")
             return jsonify({'error': 'Configuration not loaded'}), 500
 
-            
-        data = request.get_json()
-        if not data:
-             _LOGGER.error("No JSON data received in generate_ha_card")
-             return jsonify({'error': 'Invalid request'}), 400
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            _LOGGER.error("No JSON data received in generate_ha_card")
+            return jsonify({'error': 'Invalid request'}), 400
 
-        fuel_type = data.get('fuel_type', 'P98')
+        fuel_type = str(data.get('fuel_type', 'P98'))
         _LOGGER.info("Generating HA card for fuel type: %s", fuel_type)
-        
-        if fuel_type == 'Average':
-            yaml_content = """type: custom:vertical-stack-in-card
-cards:
-  - type: custom:mushroom-title-card
-    title: 📊 Average Fuel Prices
-    alignment: center
-    card_mod:
-      style: |
-        ha-card {
-          font-size: 18px;
-          font-weight: bold;
-        }
-  - type: custom:auto-entities
-    card:
-      type: grid
-      columns: 2
-      square: false
-    card_param: cards
-    sort:
-      method: name
-    filter:
-      include:
-        - entity_id: sensor.average_prices_*_price
-          options:
-            type: custom:mushroom-entity-card
-            icon: mdi:gas-station
-            icon_color: blue
-    exclude: []
-    show_empty: true"""
-            return jsonify({'yaml': yaml_content})
-        
-        # Get all stations that support this fuel type
-        stations_list = cfg.stations
-        if cfg.db:
-            try:
-                db_stations = cfg.db.get_stations()
-                if db_stations is not None:
-                    stations_list = db_stations
-            except Exception as e:
-                _LOGGER.error("Failed to fetch stations from DB: %s", e)
-        
-        _LOGGER.info("Found %d configured stations", len(stations_list))
 
-        # Build list of entities for this fuel type using cached station names from SQLite
-        entities = []
-        for station in stations_list:
-            if fuel_type in station['fuel_types']:
-                sid = station['station_id']
-                name = station.get('station_name') or f"Station {sid}"
-                
-                device_slug = ha_slugify(name)
-                fuel_slug = ha_slugify(fuel_type)
-                entity_id = f"sensor.{device_slug}_{fuel_slug}_price"
-                
-                entities.append(entity_id)
-
-        _LOGGER.info("Generated %d entities", len(entities))
-
-        # If no entities found, return error
-        if not entities:
-            return jsonify({'error': f'No stations found with fuel type {fuel_type}'}), 404
-            
-        # Generate the YAML content
-        fuel_slug = ha_slugify(fuel_type)
+        yaml_content, err, status_code = generate_ha_card_yaml(fuel_type, list(cfg.stations))
+        if err:
+            return jsonify({'error': err}), status_code
+        return jsonify({'yaml': yaml_content}), 200
         
-        # Create the prices list string for the template
-        prices_list_str = ",\n                ".join([f"states('{e}') | float(0)" for e in entities])
-        
-        yaml_content = f"""type: custom:vertical-stack-in-card
-cards:
-  - type: custom:mushroom-title-card
-    title: ⛽ {fuel_type} Fuel Prices
-    alignment: center
-    card_mod:
-      style: |
-        ha-card {{
-          font-size: 18px;
-          font-weight: bold;
-        }}
-  - type: custom:auto-entities
-    card:
-      type: grid
-      columns: 1
-      square: false
-    card_param: cards
-    sort:
-      method: state
-      numeric: true
-      reverse: false
-    filter:
-      include:
-        - entity_id: sensor.*_{fuel_slug}_price
-          options:
-            type: custom:mushroom-template-card
-            icon: mdi:fuel
-            primary: >-
-              {{% set name = state_attr(entity, 'friendly_name') %}} {{% if name is
-              not none %}}
-                {{{{ name | replace(' {fuel_type} Price', '') }}}}
-              {{% else %}}
-                {{{{ entity }}}}
-              {{% endif %}}
-            secondary: "{{{{ states(entity) }}}} ¢/L"
-            icon_color: |
-              {{% set prices = [
-                {prices_list_str}
-              ] | select('>', 0) | list | sort %}}
-              {{% set value = states(entity) | float(0) %}}
-              {{% if prices | length > 0 and value > 0 %}}
-                {{% if value == prices[0] %}} green
-                {{% elif prices | length > 1 and value == prices[1] %}} darkgreen
-                {{% elif value == prices[-1] %}} red
-                {{% elif prices | length > 1 and value == prices[-2] %}} lightcoral
-                {{% else %}} orange
-                {{% endif %}}
-              {{% else %}}
-                grey
-              {{% endif %}}
-    exclude: []
-    show_empty: true"""
-        
-        return jsonify({'yaml': yaml_content})
-        
-    except Exception as e:
+    except Exception:
         _LOGGER.exception("Unexpected error in generate_ha_card")
         return jsonify({'error': 'Failed to generate HA card'}), 500
 
@@ -1437,31 +1410,37 @@ cards:
 @login_required
 def create_backup():
     """Create a backup of InfluxDB data and return the filename."""
-    if not config:
+    cfg, _ = refresh_config_and_fetcher()
+    if not cfg:
         return jsonify({'error': 'Configuration not loaded'}), 500
     
+    backup_dir = None
     try:
+        if not _is_valid_http_url(cfg.influxdb_url):
+            return jsonify({'error': 'Invalid InfluxDB URL configured'}), 400
+        if not is_safe_influx_identifier(cfg.influxdb_org):
+            return jsonify({'error': 'Invalid InfluxDB organization configured'}), 400
+        if not is_safe_influx_identifier(cfg.influxdb_bucket):
+            return jsonify({'error': 'Invalid InfluxDB bucket configured'}), 400
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_dir = Path(config.data_dir) / 'backups' / timestamp
+        backup_dir = Path(cfg.data_dir) / 'backups' / timestamp
         backup_dir.mkdir(parents=True, exist_ok=True)
         
         _LOGGER.info("Starting InfluxDB backup to %s", backup_dir)
-        
-        if not _is_valid_http_url(config.influxdb_url):
-            return jsonify({'error': 'Invalid InfluxDB URL configured'}), 400
 
         # Run influx backup command using env var instead of CLI arg to avoid process listing leak
         env = os.environ.copy()
-        env['INFLUX_TOKEN'] = config.influxdb_token
+        env['INFLUX_TOKEN'] = cfg.influxdb_token
         cmd = [
             "influx", "backup",
             str(backup_dir),
-            "--host", config.influxdb_url,
-            "--org", config.influxdb_org,
-            "--bucket", config.influxdb_bucket
+            "--host", cfg.influxdb_url,
+            "--org", cfg.influxdb_org,
+            "--bucket", cfg.influxdb_bucket
         ]
         
-        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=_INFLUX_CLI_TIMEOUT)
         
         if result.returncode != 0:
             _LOGGER.error("Backup failed (code %d): %s\nStdout: %s", result.returncode, result.stderr, result.stdout)
@@ -1471,7 +1450,7 @@ def create_backup():
         _LOGGER.info("Backup command successful, creating zip file")
         
         # Create zip file
-        backups_root = Path(config.data_dir) / 'backups'
+        backups_root = Path(cfg.data_dir) / 'backups'
         zip_filename = f"backup_{timestamp}.zip"
         zip_path = backups_root / zip_filename
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
@@ -1502,8 +1481,15 @@ def create_backup():
             'size': zip_path.stat().st_size
         }), 200
         
+    except subprocess.TimeoutExpired:
+        _LOGGER.error("Backup timed out after %ds", _INFLUX_CLI_TIMEOUT)
+        if backup_dir:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return jsonify({'error': 'Backup timed out'}), 504
     except Exception as exc:
         _LOGGER.error("Backup exception: %s", exc)
+        if backup_dir:
+            shutil.rmtree(backup_dir, ignore_errors=True)
         return jsonify({'error': 'Backup failed'}), 500
 
 
@@ -1535,10 +1521,11 @@ def download_backup(filename):
 @login_required
 def restore_backup():
     """Restore InfluxDB data from a backup zip file."""
-    if not config:
+    cfg, _ = refresh_config_and_fetcher()
+    if not cfg:
         return jsonify({'error': 'Configuration not loaded'}), 500
     
-    if not _is_valid_http_url(config.influxdb_url):
+    if not _is_valid_http_url(cfg.influxdb_url):
         return jsonify({'error': 'Invalid InfluxDB URL configured'}), 400
 
     if 'file' not in request.files:
@@ -1552,31 +1539,59 @@ def restore_backup():
         return jsonify({'error': 'File must be a .zip archive'}), 400
 
     try:
-        with tempfile.TemporaryDirectory(dir=config.data_dir, prefix='restore_') as tmp:
+        with tempfile.TemporaryDirectory(dir=cfg.data_dir, prefix='restore_') as tmp:
             temp_root = Path(tmp).resolve()
             zip_path = temp_root / 'restore.zip'
             extract_dir = (temp_root / 'extracted').resolve()
             extract_dir.mkdir(parents=True, exist_ok=True)
             file.save(zip_path)
             
+            total_extracted = 0
             with zipfile.ZipFile(zip_path, 'r') as zipf:
-                for member in zipf.namelist():
-                    target_path = (extract_dir / member).resolve()
+                infos = zipf.infolist()
+                if len(infos) > _MAX_RESTORE_FILES:
+                    return jsonify({'error': 'Invalid archive: too many files'}), 400
+
+                for info in infos:
+                    if stat.S_ISLNK(info.external_attr >> 16):
+                        _LOGGER.error("Symlink entry blocked in restore archive: %s", info.filename)
+                        return jsonify({'error': 'Invalid archive: symlinks are not allowed'}), 400
+
+                    target_path = (extract_dir / info.filename).resolve()
                     if not target_path.is_relative_to(extract_dir):
-                        _LOGGER.error("Zip Slip vulnerability detected: %s", member)
+                        _LOGGER.error("Zip Slip vulnerability detected: %s", info.filename)
                         return jsonify({'error': 'Invalid archive: contains unsafe paths'}), 400
-                    zipf.extract(member, extract_dir)
+
+                    if info.is_dir():
+                        target_path.mkdir(parents=True, exist_ok=True)
+                        continue
+
+                    if total_extracted + info.file_size > _MAX_RESTORE_UNCOMPRESSED_BYTES:
+                        _LOGGER.error("Zip bomb / oversized archive blocked: %s", info.filename)
+                        return jsonify({'error': 'Invalid archive: exceeds maximum uncompressed size'}), 400
+
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zipf.open(info, 'r') as src, open(target_path, 'wb') as dst:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            total_extracted += len(chunk)
+                            if total_extracted > _MAX_RESTORE_UNCOMPRESSED_BYTES:
+                                _LOGGER.error("Zip bomb blocked during streaming extraction")
+                                return jsonify({'error': 'Invalid archive: exceeds maximum uncompressed size'}), 400
+                            dst.write(chunk)
                 
             env = os.environ.copy()
-            env['INFLUX_TOKEN'] = config.influxdb_token
+            env['INFLUX_TOKEN'] = cfg.influxdb_token
             cmd = [
                 "influx", "restore",
                 str(extract_dir),
-                "--host", config.influxdb_url,
+                "--host", cfg.influxdb_url,
                 "--full"
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=_INFLUX_CLI_TIMEOUT)
             
             if result.returncode != 0:
                 _LOGGER.error("Restore failed: %s", result.stderr)
@@ -1584,6 +1599,11 @@ def restore_backup():
                 
             return jsonify({'message': 'Restore completed successfully'}), 200
         
+    except zipfile.BadZipFile:
+        return jsonify({'error': 'Invalid zip archive'}), 400
+    except subprocess.TimeoutExpired:
+        _LOGGER.error("Restore timed out after %ds", _INFLUX_CLI_TIMEOUT)
+        return jsonify({'error': 'Restore timed out'}), 504
     except Exception as exc:
         _LOGGER.error("Restore exception: %s", exc)
         return jsonify({'error': 'Restore failed'}), 500

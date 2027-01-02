@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import sys
 import threading
@@ -166,6 +167,7 @@ class ConfigDatabase:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
+                session_token TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -214,6 +216,12 @@ class ConfigDatabase:
                 cursor.execute(f"ALTER TABLE stations ADD COLUMN {col} TEXT DEFAULT ''")
             except sqlite3.OperationalError:
                 pass
+
+        # Add session_token column to users table if it doesn't exist (for migration)
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN session_token TEXT DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
 
         # Create indexes for foreign keys / frequent lookups
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_webauthn_user_id ON webauthn_credentials(user_id)")
@@ -271,6 +279,33 @@ class ConfigDatabase:
             return True
         except Exception as exc:
             _LOGGER.error("Failed to set setting %s: %s", key, exc)
+            return False
+
+    def set_settings(self, updates: Dict[str, str]) -> bool:
+        """Atomically persist multiple settings in a single transaction."""
+        if not self.conn:
+            return False
+        if not updates:
+            return True
+
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.executemany("""
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = CURRENT_TIMESTAMP
+            """, list(updates.items()))
+            self.conn.commit()
+            return True
+        except Exception as exc:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            _LOGGER.error("Failed to atomically save settings: %s", exc)
             return False
 
     def get_all_settings(self) -> Dict[str, str]:
@@ -397,7 +432,7 @@ class ConfigDatabase:
             return False
 
     def delete_station(self, station_id: int) -> bool:
-        """Delete a station.
+        """Delete a station and cascade-delete its price alerts atomically.
         
         Args:
             station_id: Station ID
@@ -410,10 +445,17 @@ class ConfigDatabase:
         
         try:
             cursor = self.conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("DELETE FROM price_alerts WHERE station_id = ?", (station_id,))
             cursor.execute("DELETE FROM stations WHERE station_id = ?", (station_id,))
+            deleted = cursor.rowcount > 0
             self.conn.commit()
-            return cursor.rowcount > 0
+            return deleted
         except Exception as exc:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
             _LOGGER.error("Failed to delete station %d: %s", station_id, exc)
             return False
 
@@ -559,7 +601,7 @@ class ConfigDatabase:
         if not self.conn:
             return None
         cursor = self.conn.cursor()
-        cursor.execute("SELECT id, username, password_hash FROM users WHERE id = ?", (user_id,))
+        cursor.execute("SELECT id, username, password_hash, session_token FROM users WHERE id = ?", (user_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
 
@@ -568,7 +610,7 @@ class ConfigDatabase:
         if not self.conn:
             return None
         cursor = self.conn.cursor()
-        cursor.execute("SELECT id, username, password_hash FROM users WHERE username = ?", (username,))
+        cursor.execute("SELECT id, username, password_hash, session_token FROM users WHERE username = ?", (username,))
         row = cursor.fetchone()
         return dict(row) if row else None
 
@@ -578,9 +620,10 @@ class ConfigDatabase:
             return None
         try:
             cursor = self.conn.cursor()
+            session_token = secrets.token_hex(16)
             cursor.execute(
-                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                (username, password_hash)
+                "INSERT INTO users (username, password_hash, session_token) VALUES (?, ?, ?)",
+                (username, password_hash, session_token)
             )
             self.conn.commit()
             return cursor.lastrowid
@@ -602,9 +645,10 @@ class ConfigDatabase:
             if cursor.fetchone()[0] > 0:
                 self.conn.rollback()
                 return None
+            session_token = secrets.token_hex(16)
             cursor.execute(
-                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                (username, password_hash)
+                "INSERT INTO users (username, password_hash, session_token) VALUES (?, ?, ?)",
+                (username, password_hash, session_token)
             )
             self.conn.commit()
             return cursor.lastrowid
@@ -617,14 +661,15 @@ class ConfigDatabase:
             return None
 
     def update_password(self, user_id: int, password_hash: str) -> bool:
-        """Update a user's password hash."""
+        """Update a user's password hash and rotate their session_token to invalidate old sessions."""
         if not self.conn:
             return False
         try:
             cursor = self.conn.cursor()
+            new_token = secrets.token_hex(16)
             cursor.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
-                (password_hash, user_id)
+                "UPDATE users SET password_hash = ?, session_token = ? WHERE id = ?",
+                (password_hash, new_token, user_id)
             )
             self.conn.commit()
             return cursor.rowcount > 0
@@ -808,10 +853,10 @@ class Config:
                 return self.load_from_database()
 
             with open(config_file, 'r') as f:
-                config_data = yaml.safe_load(f)
+                config_data = yaml.safe_load(f) or {}
 
             # Load InfluxDB configuration
-            if 'influxdb' in config_data:
+            if 'influxdb' in config_data and isinstance(config_data['influxdb'], dict):
                 influx_config = config_data['influxdb']
                 self.influxdb_url = influx_config.get('url', self.influxdb_url)
                 self.influxdb_token = influx_config.get('token', self.influxdb_token)
@@ -819,21 +864,21 @@ class Config:
                 self.influxdb_bucket = influx_config.get('bucket', self.influxdb_bucket)
             
             # Load Fuel API configuration
-            if 'fuel_api' in config_data:
+            if 'fuel_api' in config_data and isinstance(config_data['fuel_api'], dict):
                 api_config = config_data['fuel_api']
                 self.fuel_api_client_id = api_config.get('client_id', self.fuel_api_client_id)
                 self.fuel_api_client_secret = api_config.get('client_secret', self.fuel_api_client_secret)
             
             # Load Notification configuration
-            if 'notifications' in config_data:
+            if 'notifications' in config_data and isinstance(config_data['notifications'], dict):
                 notif_config = config_data['notifications']
-                if 'discord' in notif_config:
+                if 'discord' in notif_config and isinstance(notif_config['discord'], dict):
                     discord_config = notif_config['discord']
                     self.discord_webhook_url = discord_config.get('webhook_url', self.discord_webhook_url)
                     self.discord_price_threshold = float(discord_config.get('price_threshold', self.discord_price_threshold))
 
             # Load MQTT configuration (optional in YAML)
-            if 'mqtt' in config_data:
+            if 'mqtt' in config_data and isinstance(config_data['mqtt'], dict):
                 mqtt_config = config_data['mqtt']
                 self.mqtt_broker = mqtt_config.get('broker', self.mqtt_broker)
                 self.mqtt_port = mqtt_config.get('port', self.mqtt_port)
@@ -841,9 +886,9 @@ class Config:
                 self.mqtt_password = mqtt_config.get('password', self.mqtt_password)
                 self.mqtt_discovery_prefix = mqtt_config.get('discovery_prefix', self.mqtt_discovery_prefix)
 
-            # Load stations configuration
+            # Load stations configuration (treat null/empty YAML block as empty list)
             if 'stations' in config_data:
-                self.stations = config_data['stations']
+                self.stations = config_data.get('stations') or []
                 
                 # Validate fuel types
                 for station in self.stations:
@@ -854,7 +899,7 @@ class Config:
                     ]
                     if invalid_types:
                         _LOGGER.warning(
-                            "Station %d has invalid fuel types: %s",
+                            "Station %s has invalid fuel types: %s",
                             station.get('station_id'),
                             invalid_types
                         )
@@ -865,9 +910,10 @@ class Config:
 
             _LOGGER.info("Configuration loaded from %s", config_path)
             
-            # Migrate to database if it doesn't exist
+            # Apply environment bootstrap overrides before migrating to a fresh database
             if not Path(self.db_path).exists():
-                _LOGGER.info("Migrating configuration from YAML to database")
+                self.load_from_env(override=True)
+                _LOGGER.info("Migrating configuration from YAML/env to database")
                 self.migrate_to_database()
             
             return True
@@ -989,34 +1035,30 @@ class Config:
                 return False
         
         try:
-            # Save all settings
-            self.db.set_setting('influxdb_url', self.influxdb_url)
-            self.db.set_setting('influxdb_token', self.influxdb_token)
-            self.db.set_setting('influxdb_org', self.influxdb_org)
-            self.db.set_setting('influxdb_bucket', self.influxdb_bucket)
-            
-            self.db.set_setting('fuel_api_client_id', self.fuel_api_client_id)
-            self.db.set_setting('fuel_api_client_secret', self.fuel_api_client_secret)
-            
-            self.db.set_setting('discord_webhook_url', self.discord_webhook_url)
-            self.db.set_setting('discord_price_threshold', str(self.discord_price_threshold))
-            
-            # Save MQTT settings
-            self.db.set_setting('mqtt_broker', self.mqtt_broker)
-            self.db.set_setting('mqtt_port', str(self.mqtt_port))
-            self.db.set_setting('mqtt_user', self.mqtt_user)
-            self.db.set_setting('mqtt_password', self.mqtt_password)
-            self.db.set_setting('mqtt_discovery_prefix', self.mqtt_discovery_prefix)
-            
-            self.db.set_setting('poll_interval', str(self.poll_interval))
-            self.db.set_setting('cron_schedule', self.cron_schedule)
-            self.db.set_setting('timezone', self.timezone)
-            self.db.set_setting('log_level', self.log_level)
-            
-            # Auth settings
-            self.db.set_setting('auth_enabled', 'true' if self.auth_enabled else 'false')
-            self.db.set_setting('webauthn_rp_id', self.webauthn_rp_id)
-            self.db.set_setting('webauthn_rp_name', self.webauthn_rp_name)
+            all_settings = {
+                'influxdb_url': self.influxdb_url,
+                'influxdb_token': self.influxdb_token,
+                'influxdb_org': self.influxdb_org,
+                'influxdb_bucket': self.influxdb_bucket,
+                'fuel_api_client_id': self.fuel_api_client_id,
+                'fuel_api_client_secret': self.fuel_api_client_secret,
+                'discord_webhook_url': self.discord_webhook_url,
+                'discord_price_threshold': str(self.discord_price_threshold),
+                'mqtt_broker': self.mqtt_broker,
+                'mqtt_port': str(self.mqtt_port),
+                'mqtt_user': self.mqtt_user,
+                'mqtt_password': self.mqtt_password,
+                'mqtt_discovery_prefix': self.mqtt_discovery_prefix,
+                'poll_interval': str(self.poll_interval),
+                'cron_schedule': self.cron_schedule,
+                'timezone': self.timezone,
+                'log_level': self.log_level,
+                'auth_enabled': 'true' if self.auth_enabled else 'false',
+                'webauthn_rp_id': self.webauthn_rp_id,
+                'webauthn_rp_name': self.webauthn_rp_name,
+            }
+            if not self.db.set_settings(all_settings):
+                return False
 
             _LOGGER.info("Configuration saved to database")
             return True
@@ -1025,47 +1067,43 @@ class Config:
             _LOGGER.error("Failed to save configuration to database: %s", exc)
             return False
 
-    def load_from_env(self):
-        """Load configuration from environment variables."""
+    def load_from_env(self, override: bool = True):
+        """Load configuration from environment variables.
+
+        Args:
+            override: When True, env vars override existing values. When False,
+                      env vars only populate fields that are currently empty/unset
+                      (so SQLite remains the single source of truth after bootstrap).
+        """
         load_dotenv()
-        
-        # Override with environment variables if present
-        if os.getenv('INFLUXDB_URL'):
-            self.influxdb_url = os.getenv('INFLUXDB_URL')
-        if os.getenv('INFLUXDB_TOKEN'):
-            self.influxdb_token = os.getenv('INFLUXDB_TOKEN')
-        if os.getenv('INFLUXDB_ORG'):
-            self.influxdb_org = os.getenv('INFLUXDB_ORG')
-        if os.getenv('INFLUXDB_BUCKET'):
-            self.influxdb_bucket = os.getenv('INFLUXDB_BUCKET')
-            
-        # Load Fuel API env vars
-        if os.getenv('FUEL_API_CLIENT_ID'):
-            self.fuel_api_client_id = os.getenv('FUEL_API_CLIENT_ID')
-        if os.getenv('FUEL_API_CLIENT_SECRET'):
-            self.fuel_api_client_secret = os.getenv('FUEL_API_CLIENT_SECRET')
-            
-        # Load MQTT env vars
-        if os.getenv('MQTT_BROKER'):
-            self.mqtt_broker = os.getenv('MQTT_BROKER')
-        if os.getenv('MQTT_PORT'):
+
+        def _apply(attr: str, env_key: str):
+            val = os.getenv(env_key)
+            if val and (override or not getattr(self, attr)):
+                setattr(self, attr, val)
+
+        _apply('influxdb_url', 'INFLUXDB_URL')
+        _apply('influxdb_token', 'INFLUXDB_TOKEN')
+        _apply('influxdb_org', 'INFLUXDB_ORG')
+        _apply('influxdb_bucket', 'INFLUXDB_BUCKET')
+
+        _apply('fuel_api_client_id', 'FUEL_API_CLIENT_ID')
+        _apply('fuel_api_client_secret', 'FUEL_API_CLIENT_SECRET')
+
+        _apply('mqtt_broker', 'MQTT_BROKER')
+        if os.getenv('MQTT_PORT') and (override or not self.mqtt_port):
             try:
                 self.mqtt_port = int(os.getenv('MQTT_PORT'))
             except ValueError:
                 pass
-        if os.getenv('MQTT_USER'):
-            self.mqtt_user = os.getenv('MQTT_USER')
-        if os.getenv('MQTT_PASSWORD'):
-            self.mqtt_password = os.getenv('MQTT_PASSWORD')
-        if os.getenv('MQTT_DISCOVERY_PREFIX'):
-            self.mqtt_discovery_prefix = os.getenv('MQTT_DISCOVERY_PREFIX')
-            
-        if os.getenv('TIMEZONE'):
-            self.timezone = os.getenv('TIMEZONE')
-        if os.getenv('CRON_SCHEDULE'):
-            self.cron_schedule = os.getenv('CRON_SCHEDULE')
-        
-        _LOGGER.debug("Environment variables loaded")
+        _apply('mqtt_user', 'MQTT_USER')
+        _apply('mqtt_password', 'MQTT_PASSWORD')
+        _apply('mqtt_discovery_prefix', 'MQTT_DISCOVERY_PREFIX')
+
+        _apply('timezone', 'TIMEZONE')
+        _apply('cron_schedule', 'CRON_SCHEDULE')
+
+        _LOGGER.debug("Environment variables loaded (override=%s)", override)
 
     def validate(self) -> bool:
         """
@@ -1086,7 +1124,7 @@ class Config:
             errors.append("InfluxDB bucket is required")
 
         if not self.stations:
-            errors.append("At least one station must be configured")
+            _LOGGER.warning("No stations configured yet; scheduler will remain idle until stations are added")
         else:
             for station in self.stations:
                 if 'station_id' not in station:

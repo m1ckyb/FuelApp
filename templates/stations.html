@@ -498,7 +498,7 @@
             loadStations();
         } catch (error) {
             console.error('Error updating station:', error);
-            showToast('Failed to update station', 'error');
+            showToast(error.message || 'Failed to update station', 'error');
         }
     }
     
@@ -522,7 +522,7 @@
             loadStations();
         } catch (error) {
             console.error('Error deleting station:', error);
-            showToast('Failed to delete station', 'error');
+            showToast(error.message || 'Failed to delete station', 'error');
         }
     }
 </script>

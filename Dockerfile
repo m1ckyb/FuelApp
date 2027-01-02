@@ -12,11 +12,23 @@ RUN apk add --no-cache \
     curl \
     tzdata
 
-# Install InfluxDB CLI
+# Install InfluxDB CLI with SHA-256 verification
 RUN ARCH=$(uname -m) && \
-    if [ "$ARCH" = "x86_64" ]; then ARCH="amd64"; elif [ "$ARCH" = "aarch64" ]; then ARCH="arm64"; fi && \
-    curl -fSL https://download.influxdata.com/influxdb/releases/influxdb2-client-2.7.3-linux-${ARCH}.tar.gz | tar xz && \
-    mv influx /usr/local/bin/
+    if [ "$ARCH" = "x86_64" ]; then \
+        ARCH="amd64"; \
+        EXPECTED_SHA="a266f304547463b6bc7886bf45e37d252bcc0ceb3156ab8d78c52561558fbfe6"; \
+    elif [ "$ARCH" = "aarch64" ]; then \
+        ARCH="arm64"; \
+        EXPECTED_SHA="d5d09f5279aa32d692362cd096d002d787b3983868487e6f27379b1e205b4ba2"; \
+    else \
+        echo "Unsupported architecture: $ARCH" && exit 1; \
+    fi && \
+    TARBALL="/tmp/influxdb2-client.tar.gz" && \
+    curl -fsSL "https://download.influxdata.com/influxdb/releases/influxdb2-client-2.7.3-linux-${ARCH}.tar.gz" -o "$TARBALL" && \
+    echo "${EXPECTED_SHA}  ${TARBALL}" | sha256sum -c - && \
+    tar xzf "$TARBALL" && \
+    mv influx /usr/local/bin/ && \
+    rm -f "$TARBALL"
 
 # Install Python dependencies into a virtual env
 RUN python -m venv /opt/venv
@@ -44,15 +56,12 @@ ENV PATH="/opt/venv/bin:$PATH"
 # Copy influx binary from builder
 COPY --from=builder /usr/local/bin/influx /usr/local/bin/influx
 
-# Copy application files
+# Copy application files (omit docs and dev scripts from runtime image)
 COPY run.py .
 COPY VERSION.txt .
-COPY CHANGELOG.md .
-COPY unreleased.md .
 COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY app/ ./app/
 COPY templates/ ./templates/
-COPY scripts/ ./scripts/
 
 # Create config directory
 RUN mkdir -p /app/config

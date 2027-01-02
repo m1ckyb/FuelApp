@@ -20,7 +20,7 @@ The application is built with a modular architecture:
 - `app/mqtt.py`: Home Assistant MQTT integration logic.
 - `app/notifications.py`: Discord and other notification providers.
 - `docker-compose.yml`: Defines the multi-container setup.
-- `VERSION.txt`: Contains the current semantic version of the application.
+- `VERSION.txt`: Contains the current CalVer version (`YYYY.M.MICRO`, e.g., `2027.1.0`) of the application.
 - `CHANGELOG.md`: Tracks history of changes.
 - `unreleased.md`: Buffer for upcoming release notes.
 - `SECURITY/`: Contains historical security scan reports (Bandit, pip-audit).
@@ -58,15 +58,14 @@ When requested to "Make a dev release":
 1. **Push to Dev**: Push the current code to the `dev` branch.
 
 ### Make a release
-When requested to "Make a release", where `<type>` is **Patch**, **Minor**, or **Major**, the following steps must be performed on the `dev` branch:
+When requested to "Make a release", the following steps must be performed on the `dev` branch:
 
-1.  **Determine New Version**: Read the current version from `VERSION.txt` (e.g., X.Y.Z).
-    - For a **Patch** release, the new version will be X.Y.(Z+1).
-    - For a **Minor** release, the new version will be X.(Y+1).0.
-    - For a **Major** release, the new version will be (X+1).0.0.
+1.  **Determine New Version**: This project uses [Calendar Versioning (CalVer)](https://calver.org/) in `YYYY.M.MICRO` format (non-zero-padded month, e.g., `2027.1.0`). Read the current version from `VERSION.txt` and check the current year (`YYYY`) and month (`M`, without leading zero):
+    - If `VERSION.txt` already starts with the current `YYYY.M.` (e.g., `2027.1.0`), increment `MICRO` by 1 (e.g., `2027.1.1`).
+    - Otherwise (new month, new year, or migrating from a previous scheme), set the new version to `YYYY.M.0` (e.g., `2027.1.0`).
 
 2.  **Update CHANGELOG.md**:
-    - Create a new version heading with the new version number and current date (e.g., `## [1.0.0] - YYYY-MM-DD`).
+    - Create a new version heading with the new version number and current date (e.g., `## [2027.1.0] - 2027-01-02`).
     - Move only the content from `unreleased.md` that hasn't been released yet into this new section.
     - **CRITICAL**: Ensure you do not duplicate entries already present in older versions of `CHANGELOG.md`.
     - Do not add an `[Unreleased]` section back to the top of `CHANGELOG.md`.
@@ -75,7 +74,7 @@ When requested to "Make a release", where `<type>` is **Patch**, **Minor**, or *
 
 4.  **Update VERSION.txt**: Change the content of `VERSION.txt` to the new version number.
 
-5.  **Update docker-compose.yml**: Update the image tags for the services to the new version number.
+5.  **Update docker-compose.yml**: Update the image tags for the services to the new version number (if tagged images are used).
 
 6.  **Update Documentation**: Review `README.md` and other docs to reflect new features or significant changes.
 
@@ -84,4 +83,4 @@ When requested to "Make a release", where `<type>` is **Patch**, **Minor**, or *
 8.  **Merge to Main**: Checkout `main`, merge `dev`, and push to `origin main`.
 
 9.  **GitHub Release**: Use the `gh` CLI to create a release/pre-release on GitHub, using the notes extracted from the changelog.
-    - **Command**: `gh release create vX.Y.Z --title "vX.Y.Z - Description" --notes "content from changelog" --prerelease`
+    - **Command**: `gh release create vYYYY.M.MICRO --title "vYYYY.M.MICRO - Description" --notes "content from changelog" --prerelease`

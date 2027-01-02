@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional, Any
@@ -16,7 +17,7 @@ from nsw_tas_fuel import NSWFuelApiClient, NSWFuelApiClientError, Station
 
 _LOGGER = logging.getLogger(__name__)
 
-_SAFE_INFLUX_IDENT = re.compile(r'^[A-Za-z0-9_.\-]{1,128}$')
+_SAFE_INFLUX_IDENT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$')
 
 
 def is_safe_influx_identifier(value: str) -> bool:
@@ -89,39 +90,56 @@ class FuelDataFetcher:
                 stations_map: dict[int, Station] = {}
                 prices_list: list[Any] = []
                 
-                # 1. Fetch reference data to get Station objects for all required states
-                for state in states:
-                    try:
-                        ref_data = await client.get_reference_data(states=[state])
-                        for s in ref_data.stations:
-                            stations_map[s.code] = s
-                    except Exception as e:
-                        _LOGGER.error("Failed to fetch reference data for %s: %s", state, e)
-
-                # 2. Fetch prices
-                # For NSW, we can use the bulk API (default)
-                if 'NSW' in states:
+                # 1. Fetch prices & reference data concurrently where possible.
+                # For NSW, bulk get_fuel_prices() already returns both stations and prices,
+                # avoiding a redundant get_reference_data(states=['NSW']) round-trip.
+                async def _fetch_nsw():
                     try:
                         nsw_data = await client.get_fuel_prices()
-                        prices_list.extend(nsw_data.prices)
-                        # Also merge any stations we might have missed
-                        for s in nsw_data.stations:
-                            stations_map[s.code] = s
+                        return nsw_data.stations, nsw_data.prices
                     except Exception as e:
                         _LOGGER.error("Failed to fetch bulk NSW prices: %s", e)
+                        try:
+                            ref_data = await client.get_reference_data(states=['NSW'])
+                            return ref_data.stations, []
+                        except Exception as ref_err:
+                            _LOGGER.error("Failed to fetch NSW reference data fallback: %s", ref_err)
+                            return [], []
+
+                async def _fetch_ref(state: str):
+                    try:
+                        ref_data = await client.get_reference_data(states=[state])
+                        return ref_data.stations
+                    except Exception as e:
+                        _LOGGER.error("Failed to fetch reference data for %s: %s", state, e)
+                        return []
+
+                coros = []
+                coro_kinds = []
+                if 'NSW' in states:
+                    coros.append(_fetch_nsw())
+                    coro_kinds.append('NSW')
+                for state in sorted(states - {'NSW'}):
+                    coros.append(_fetch_ref(state))
+                    coro_kinds.append(state)
+
+                if coros:
+                    fetched = await asyncio.gather(*coros)
+                    for kind, result in zip(coro_kinds, fetched):
+                        if kind == 'NSW':
+                            nsw_stations, nsw_prices = result
+                            for s in nsw_stations:
+                                stations_map[s.code] = s
+                            prices_list.extend(nsw_prices)
+                        else:
+                            for s in result:
+                                stations_map[s.code] = s
                 
-                # For other states (like TAS), we fetch per station or bulk if possible.
-                # Currently the library defaults bulk price fetch to NSW only.
+                # 2. For TAS, fetch prices per requested station concurrently
                 if 'TAS' in states:
                     tas_stations = []
                     if config_stations is not None:
                         tas_stations = [s for s in config_stations if s.get('au_state') == 'TAS']
-                    else:
-                        # If we want ALL TAS prices, we'd need to fetch them.
-                        # Since we can't bulk fetch TAS prices easily with the current client,
-                        # and lookups are usually for a single ID, we'll try to fetch the 
-                        # specific station if it was in our config, or skip bulk for now.
-                        pass
                     
                     if tas_stations:
                         tasks = [
@@ -235,12 +253,15 @@ class InfluxDBWriter:
         try:
             query_api = self.client.query_api()
             
-            # Query for the last price of each station/fuel type in the last 30 days
-            query = f'from(bucket: "{self.bucket}")'
-            query += ' |> range(start: -30d)'
-            query += ' |> filter(fn: (r) => r._measurement == "fuel_price")'
-            query += ' |> filter(fn: (r) => r._field == "price")'
-            query += ' |> last()'
+            # Group by (station_id, fuel_type) so station rebrands/address changes don't split series
+            query = (
+                f'from(bucket: "{self.bucket}")'
+                ' |> range(start: -30d)'
+                ' |> filter(fn: (r) => r._measurement == "fuel_price")'
+                ' |> filter(fn: (r) => r._field == "price")'
+                ' |> group(columns: ["station_id", "fuel_type"])'
+                ' |> last()'
+            )
             
             tables = query_api.query(query)
             
@@ -379,11 +400,26 @@ class InfluxDBWriter:
 
 
 class InfluxDBReader:
-    """Reusable InfluxDB read client for web workers (avoids per-request connection pools)."""
+    """Thread-safe reusable InfluxDB read client for web workers (thread-local pools)."""
 
     def __init__(self):
-        self._client: Optional[InfluxDBClient] = None
-        self._sig: Optional[tuple[str, str, str]] = None
+        self._local = threading.local()
+
+    @property
+    def _client(self) -> Optional[InfluxDBClient]:
+        return getattr(self._local, 'client', None)
+
+    @_client.setter
+    def _client(self, value: Optional[InfluxDBClient]):
+        self._local.client = value
+
+    @property
+    def _sig(self) -> Optional[tuple[str, str, str]]:
+        return getattr(self._local, 'sig', None)
+
+    @_sig.setter
+    def _sig(self, value: Optional[tuple[str, str, str]]):
+        self._local.sig = value
 
     def _get_client(self, url: str, token: str, org: str) -> InfluxDBClient:
         sig = (url, token, org)
@@ -412,7 +448,7 @@ class InfluxDBReader:
         stations_list: list[dict],
         lookback_days: int = 30,
     ) -> tuple[StationPriceData, dict[tuple[int, str], list[float]]]:
-        """Fetch latest prices and up to 50 recent price points per series."""
+        """Fetch latest prices and up to 5 recent points per active (station_id, fuel_type)."""
         data = StationPriceData()
         last_prices: dict[tuple[int, str], list[float]] = {}
 
@@ -426,13 +462,23 @@ class InfluxDBReader:
         client = self._get_client(url, token, org)
         query_api = client.query_api()
 
+        # Restrict scan to configured station IDs plus virtual station "0" (Average Prices)
+        station_filter = ""
+        if stations_list:
+            valid_ids = sorted({str(int(s['station_id'])) for s in stations_list} | {"0"})
+            id_expr = " or ".join(f'r.station_id == "{sid}"' for sid in valid_ids)
+            station_filter = f' |> filter(fn: (r) => {id_expr})'
+
+        # Group by (station_id, fuel_type) so rebranded station_name/station_address tags
+        # merge chronologically instead of splitting into out-of-order Flux tables.
         query = (
             f'from(bucket: "{bucket}")'
             f' |> range(start: -{int(lookback_days)}d)'
-            ' |> filter(fn: (r) => r._measurement == "fuel_price")'
-            ' |> filter(fn: (r) => r._field == "price")'
+            ' |> filter(fn: (r) => r._measurement == "fuel_price" and r._field == "price")'
+            f'{station_filter}'
+            ' |> group(columns: ["station_id", "fuel_type"])'
             ' |> sort(columns: ["_time"], desc: true)'
-            ' |> limit(n: 50)'
+            ' |> limit(n: 5)'
         )
 
         tables = query_api.query(query)
@@ -496,8 +542,10 @@ class InfluxDBReader:
             f' |> filter(fn: (r) => {filter_expr})'
             ' |> filter(fn: (r) => r._field == "price")'
         )
-        if days > 30 and station_id is None and not fuel_type:
+        if days > 30 and station_id is None:
             query += ' |> aggregateWindow(every: 6h, fn: mean, createEmpty: false)'
+        elif days > 60 and station_id is not None:
+            query += ' |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)'
         query += ' |> sort(columns: ["_time"])'
 
         tables = query_api.query(query)

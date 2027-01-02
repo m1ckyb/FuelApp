@@ -2,8 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and starting after `0.1.7` this project adheres to [Calendar Versioning (CalVer)](https://calver.org/) (`YYYY.M.MICRO`). Earlier releases (`0.0.1`–`0.1.7`) used [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2027.1.0] - 2027-01-03
+### Added
+- **Testing**: Expanded `tests/test_app.py` with tests covering Flux identifier validation, cross-worker config isolation, trend calculation, newly added station dashboard placeholders, history downsampling, password updates, WebAuthn error handling, `paho-mqtt` v2 callbacks, fresh-install YAML bootstrap, station-delete alert cascading, TAS lookup caching, POST-only logout + session token rotation, zip bomb/symlink blocking, and MQTT SSRF protection.
+- **Database**: Added index on `login_attempts(updated_at)` to speed up stale rate-limit pruning and added rotatable `session_token` on `users`.
+- **Architecture**: Extracted security/validation helpers (`app/security.py`) and Home Assistant card generation (`app/ha.py`) from `app/web.py`.
+
+### Changed
+- **Versioning**: Switched project versioning scheme from Semantic Versioning (SemVer) to Calendar Versioning (CalVer, `YYYY.M.MICRO`).
+- **Architecture**: Extracted reusable worker-scoped `InfluxDBReader` and typed `CachedStation`/`CachedPrice` dataclasses into `app/data.py`, and deduplicated trend computation (`_compute_trend`) and Settings form saving (`saveConfigSection`).
+- **Performance**: Added a 5-minute TTL cache to `/api/stations/lookup`, filtered InfluxDB current-price queries to active station IDs (`limit(n: 5)`), avoided redundant NSW reference-data API calls per poll, removed duplicate per-request SQLite station reads, cached user-existence checks, and extended history downsampling to filtered >30d multi-station and >60d single-station queries.
+- **Frontend**: Added Subresource Integrity (SRI) hashes to CDN assets, removed broken `date-fns` CDN tag in favor of native `Intl.RelativeTimeFormat`, deduplicated Chart.js builders in `dashboard.html`, added warning toast styling, and replaced inline event handlers in `alerts.html` and `settings.html` with delegated listeners.
+- **Infrastructure**: Added SHA-256 checksum verification for `influxdb2-client` in `Dockerfile` and omitted docs/dev scripts from the runtime image.
+- **Dependencies**: Bumped `nsw-tas-fuel-api-client` from `0.0.1` to `0.0.2` and aligned Python requirement (`>=3.14`) across `setup.py`, CI, and documentation.
+- **Dependencies**: Bumped `PyYAML` from `6.0.3` to `6.0.5` (adds Python 3.15 support and mitigates CVE-2026-142207).
+- **Dependencies**: Bumped `croniter` from `7.0.0` to `8.0.1`.
+- **Dependencies**: Bumped `webauthn` from `3.0.1` to `3.1.0`.
+- **CI/CD**: Increased Dependabot `open-pull-requests-limit` to `10` for `pip` updates and expanded CI test matrix to Python `3.14` and `3.15`.
+
+### Fixed
+- **Reliability**: Fixed fresh-install boot crash when `stations:` in `config.yaml.docker` is empty/null, allowed the scheduler to boot idle with zero stations and retry initial InfluxDB connection, made `InfluxDBReader` thread-safe under multi-threaded Gunicorn workers, unified env-vs-SQLite config precedence, persisted config updates atomically in one transaction, cascaded alert deletion when removing stations, and added timeouts/config refresh to backup/restore CLI runs.
+- **Reliability**: Fixed InfluxDB series-splitting corruption on station rebrands by grouping Flux queries by `["station_id", "fuel_type"]`, stopped advancing `FuelApp.last_prices` before InfluxDB writes succeed, reconnected `InfluxDBWriter` dynamically on DB config changes, and fixed `_lookup_cache` returning empty fuel types on a second TAS station lookup.
+- **Reliability**: Fixed cross-worker configuration clobbering and partial in-memory mutation in `PUT /api/config` by refreshing from SQLite first, validating all fields before persisting, and writing only submitted keys.
+- **Reliability**: Ensured newly added stations appear immediately on the Dashboard before the first scheduled poll, and refreshed DB config in `/api/prices/history`.
+- **Security**: Validated `influxdb_bucket` and `influxdb_org` against Flux injection and CLI argument injection (blocking leading hyphens), disallowed runtime disabling of `auth_enabled` via API, added rate limiting to `/api/config/mqtt/test`, `/api/config/discord/test`, and `/api/config/password`, and added `Content-Security-Policy`, `Permissions-Policy`, and conditional HSTS headers.
+- **Security**: Fixed stored XSS vector in WebAuthn `transports`, gated `ProxyFix` behind `REVERSE_PROXY`, validated WebAuthn origins against `webauthn_rp_id`, converted `/logout` to CSRF-protected `POST`, rotated session tokens on password change, blocked link-local metadata IPs on HTTP/MQTT endpoints, added `MAX_CONTENT_LENGTH` + zip bomb/symlink protection to `/api/restore`, enforced `0o600` creation mode on `.flask_secret`, validated `fuel_type` in HA card generation, and fixed `scripts/check_nsw_structure.py` for async API usage.
+
+### Removed
+- Removed unused `schedule` dependency from `requirements.txt` and dead imports across `app/`.
 
 ## [0.1.7] - 2026-11-21
 ### Added

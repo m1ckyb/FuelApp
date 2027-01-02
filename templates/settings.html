@@ -193,7 +193,7 @@
                     </div>
                     <div class="mb-3">
                         <span class="config-label">Data Source</span>
-                        <div class="config-value">NSW FuelCheck API</div>
+                        <div class="config-value">NSW &amp; TAS FuelCheck API</div>
                     </div>
                     <div class="mb-3">
                         <span class="config-label">Configuration Storage</span>
@@ -218,8 +218,8 @@
                 </div>
                 <div class="card-body">
                     <p class="small text-secondary mb-0">
-                        Data provided by NSW Government FuelCheck. This application is not officially 
-                        affiliated with or endorsed by NSW Government or FuelCheck. 
+                        Data provided by NSW Government FuelCheck and Tasmanian FuelCheck. This application is not officially 
+                        affiliated with or endorsed by NSW/TAS Government or FuelCheck. 
                         <br><br>
                         Prices are updated based on your configured polling interval and stored in InfluxDB 
                         for historical analysis.
@@ -300,6 +300,12 @@
     document.addEventListener('DOMContentLoaded', function() {
         loadConfig();
         haCardModal = new bootstrap.Modal(document.getElementById('haCardModal'));
+        document.getElementById('passkeysList').addEventListener('click', function(e) {
+            const btn = e.target.closest('.delete-passkey-btn');
+            if (btn) {
+                deletePasskey(btn.dataset.credentialId);
+            }
+        });
     });
 
     function openHAGeneratorModal() {
@@ -1006,15 +1012,19 @@
             
             let html = '<div class="list-group list-group-flush">';
             data.credentials.forEach(cred => {
+                const safeId = escapeHtml(cred.id);
+                const safeIdPrefix = escapeHtml(String(cred.id || '').substring(0, 16));
+                const safeSignCount = escapeHtml(cred.sign_count);
+                const safeTransports = escapeHtml((Array.isArray(cred.transports) ? cred.transports : []).join(', ') || 'unknown');
                 html += `
                     <div class="list-group-item bg-transparent border-secondary px-0 py-2 d-flex justify-content-between align-items-center">
                         <div>
-                            <div class="text-white small font-monospace">${cred.id.substring(0, 16)}...</div>
+                            <div class="text-white small font-monospace">${safeIdPrefix}...</div>
                             <div class="text-secondary" style="font-size: 0.75rem;">
-                                Sign count: ${cred.sign_count} | Transports: ${cred.transports.join(', ') || 'unknown'}
+                                Sign count: ${safeSignCount} | Transports: ${safeTransports}
                             </div>
                         </div>
-                        <button class="btn btn-sm btn-outline-danger border-0" onclick="deletePasskey('${cred.id}')" title="Delete Passkey">
+                        <button class="btn btn-sm btn-outline-danger border-0 delete-passkey-btn" data-credential-id="${safeId}" title="Delete Passkey">
                             <i class="bi bi-trash"></i>
                         </button>
                     </div>

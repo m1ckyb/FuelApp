@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from croniter import croniter
@@ -46,6 +47,12 @@ class FuelApp:
             org=config.influxdb_org,
             bucket=config.influxdb_bucket
         )
+        self._influx_sig = (
+            config.influxdb_url,
+            config.influxdb_token,
+            config.influxdb_org,
+            config.influxdb_bucket,
+        )
         self.mqtt = MQTTClient(config)
         self._mqtt_sig = (
             config.mqtt_broker,
@@ -69,18 +76,33 @@ class FuelApp:
 
     def fetch_and_store(self):
         """Fetch fuel prices and store them in InfluxDB and publish to MQTT."""
-        if not self.connected:
-            _LOGGER.error("Not connected to InfluxDB, skipping update")
-            return
-
-        # Reload configuration to ensure we monitor the latest stations
+        # Reload configuration first so updated InfluxDB / MQTT / station settings apply dynamically
         if self.config.db:
             try:
                 self.config.load_from_database()
-                # Update fetcher credentials and notifications in case they changed in DB
                 self.fetcher.client_id = self.config.fuel_api_client_id
                 self.fetcher.client_secret = self.config.fuel_api_client_secret
                 self.notifications.webhook_url = self.config.discord_webhook_url
+
+                # Re-initialize InfluxDB writer if connection settings changed in DB
+                new_influx_sig = (
+                    self.config.influxdb_url,
+                    self.config.influxdb_token,
+                    self.config.influxdb_org,
+                    self.config.influxdb_bucket,
+                )
+                if new_influx_sig != self._influx_sig:
+                    _LOGGER.info("InfluxDB configuration changed, reconnecting writer...")
+                    self.writer.close()
+                    self.writer = InfluxDBWriter(
+                        url=self.config.influxdb_url,
+                        token=self.config.influxdb_token,
+                        org=self.config.influxdb_org,
+                        bucket=self.config.influxdb_bucket,
+                    )
+                    self._influx_sig = new_influx_sig
+                    self.connect()
+
                 # Re-initialize MQTT client if broker settings changed in DB
                 new_mqtt_sig = (
                     self.config.mqtt_broker,
@@ -97,6 +119,16 @@ class FuelApp:
                     self._mqtt_sig = new_mqtt_sig
             except Exception as e:
                 _LOGGER.error("Failed to reload configuration: %s", e)
+
+        if not self.connected:
+            _LOGGER.warning("Not connected to InfluxDB, attempting reconnect...")
+            if not self.connect():
+                _LOGGER.error("Reconnect to InfluxDB failed, skipping update")
+                return
+
+        if not self.config.stations:
+            _LOGGER.info("No stations configured, skipping update cycle")
+            return
 
         _LOGGER.info("Starting fuel price update cycle")
         
@@ -120,6 +152,7 @@ class FuelApp:
 
         # Filter for InfluxDB: Only write if price has changed
         updates_by_station = {}
+        pending_prices = {}
         price_alerts_triggered = []
         
         # Map alerts for easier lookup: (station_id, fuel_type) -> threshold
@@ -178,22 +211,31 @@ class FuelApp:
                                     'increase': increase
                                 })
                             
-                        self.last_prices[(station_id, fuel_type)] = current_price
+                        pending_prices[(station_id, fuel_type)] = current_price
             
             if station_updates:
                 updates_by_station[station_id] = station_updates
 
+        # Prune stale keys for removed stations/fuel types and build effective prices for averages
+        active_keys = {
+            (sid, ftype)
+            for sid, ftypes in fuel_types_by_station.items()
+            for ftype in ftypes
+        }
+        self.last_prices = {k: v for k, v in self.last_prices.items() if k in active_keys}
+        effective_prices = {**self.last_prices, **pending_prices}
+
         # Compute average prices for monitored stations & active fuel types unconditionally for MQTT
         avg_prices = {}
         avg_counts = {}
-        for (sid, ftype), price in self.last_prices.items():
+        for (sid, ftype), price in effective_prices.items():
             if ftype in fuel_types_by_station.get(sid, []):
                 avg_prices[ftype] = avg_prices.get(ftype, 0.0) + price
                 avg_counts[ftype] = avg_counts.get(ftype, 0) + 1
                 
         averages = {ftype: round(avg_prices[ftype] / avg_counts[ftype], 1) for ftype in avg_prices if avg_counts[ftype] > 0}
 
-        # Write to InfluxDB only if there are updates
+        # Write to InfluxDB only if there are updates; only commit cache on write success
         if updates_by_station:
             success = self.writer.write_fuel_prices(
                 data,
@@ -202,17 +244,16 @@ class FuelApp:
             )
 
             if success:
+                self.last_prices.update(pending_prices)
                 _LOGGER.info("Fuel price update completed successfully (wrote changes for %d stations)", len(updates_by_station))
                 
                 if averages:
                     self.writer.write_average_prices(averages)
                     
             else:
-                _LOGGER.error("Failed to write fuel prices to InfluxDB")
-                # If write failed, we should arguably invalidate the cache for these items?
-                # But typically InfluxDB write failures are connection issues, so next run might fail too.
+                _LOGGER.error("Failed to write fuel prices to InfluxDB; retaining previous cache for retry")
         else:
-             _LOGGER.info("No price changes detected, skipping InfluxDB write")
+            _LOGGER.info("No price changes detected, skipping InfluxDB write")
 
         # Send price alerts to Discord
         if price_alerts_triggered and self.notifications.webhook_url:
@@ -313,13 +354,18 @@ class FuelApp:
 
     def run_scheduled(self):
         """Run the application with scheduled updates."""
-        if not self.connect():
-            _LOGGER.error("Failed to connect to InfluxDB, exiting")
+        global running
+        while running and not self.connect():
+            _LOGGER.error("Failed to connect to InfluxDB, retrying in 15s...")
+            for _ in range(15):
+                if not running:
+                    return
+                time.sleep(1.0)
+        if not running:
             return
 
         # Set timezone for the process
         if self.config.timezone:
-            import os
             os.environ['TZ'] = self.config.timezone
             if hasattr(time, 'tzset'):
                 time.tzset()
@@ -331,13 +377,11 @@ class FuelApp:
         self.fetch_and_store()
 
         # Main loop (supports dynamic switching between cron and interval modes)
-        global running
         last_tz = self.config.timezone
         try:
             while running:
                 # Re-apply timezone if updated in DB
                 if self.config.timezone and self.config.timezone != last_tz:
-                    import os
                     os.environ['TZ'] = self.config.timezone
                     if hasattr(time, 'tzset'):
                         time.tzset()
@@ -419,14 +463,15 @@ def main():
 
     # Load configuration
     config = Config()
+    db_existed = Path(config.db_path).exists()
     
     if not config.load_from_file(args.config):
         print(f"Error: Failed to load configuration from {args.config}")
         print(f"Please create a config file based on config.yaml.example")
         sys.exit(1)
 
-    # Load environment variables (these override file config)
-    config.load_from_env()
+    # Apply env vars only for missing fields when DB already existed, keeping SQLite authoritative
+    config.load_from_env(override=not db_existed)
 
     # Override log level if specified
     if args.log_level:
