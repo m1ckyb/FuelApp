@@ -82,5 +82,5 @@ When requested to "Make a release", the following steps must be performed on the
 
 8.  **Merge to Main**: Checkout `main`, merge `dev`, and push to `origin main`.
 
-9.  **GitHub Release**: Use the `gh` CLI to create a release/pre-release on GitHub, using the notes extracted from the changelog.
-    - **Command**: `gh release create vYYYY.M.MICRO --title "vYYYY.M.MICRO - Description" --notes "content from changelog" --prerelease`
+9.  **GitHub Release**: Use the `gh` CLI to create a release on GitHub, using the notes extracted from the changelog.
+    - **Command**: `gh release create vYYYY.M.MICRO --title "vYYYY.M.MICRO - Description" --notes "content from changelog"`
